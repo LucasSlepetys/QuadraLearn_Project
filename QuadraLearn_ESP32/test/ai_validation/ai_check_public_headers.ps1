@@ -1,4 +1,6 @@
-# Compile-only checks for the public headers. No linking, execution or hardware access.
+# AI VALIDATION ONLY - optional development check, not a user bench test.
+# This folder can be deleted without affecting firmware or the PC interfaces.
+# No linking, execution, upload or hardware access.
 # Each header is checked alone/twice, then all headers together, in C and C++.
 param(
     [string]$CCompiler = '',
@@ -6,7 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$firmwareRoot = Split-Path -Parent $PSScriptRoot
+$firmwareRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $libraryRoot = Join-Path $firmwareRoot 'lib'
 
 function Find-Compiler([string]$ExplicitPath, [string]$Name) {
@@ -61,5 +63,5 @@ finally {
     $env:PATH = $originalPath
 }
 
-Write-Host "PASS: $checks compile-only checks for $($headers.Count) headers in C and C++."
+Write-Host "AI VALIDATION PASS: $checks compile-only checks for $($headers.Count) headers in C and C++."
 Write-Host 'This checks declarations/includes only. No locomotion behaviour, linking or hardware was tested.'
