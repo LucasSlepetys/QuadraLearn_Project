@@ -1,7 +1,8 @@
 /**
  * One owner for installed servo assignments and measured calibration tables.
  * Feedback and future output conversion share this configuration read-only.
- * Diagram: Feedback FB22. New CAD mapping and command limits remain to add.
+ * Startup combines these tables with saved endpoints and CAD references.
+ * Diagram: Feedback FB22 and JointMapping tab 12.
  */
 #ifndef QUADRALEARN_SERVO_CONFIGURATION_H
 #define QUADRALEARN_SERVO_CONFIGURATION_H
@@ -10,10 +11,23 @@
 #include "servo_calibration.h"
 #include "joint_mapping.h"
 
+/** Derived command interval, after the configured HOME/OTHER clearances.
+ * Read-only for consumers; unavailable limits never mean an unrestricted joint.
+ * Feedback does not clamp its measured angle to this interval.
+ */
+typedef struct {
+    int available;
+    double servo_min_deg;
+    double servo_max_deg;
+    double joint_min_rad;
+    double joint_max_rad;
+} ServoJointLimits;
+
 typedef struct {
     const char *servo_id;                /**< NULL until the installed ID is verified. */
     ServoCalibration feedback;          /**< Shared a/V/duty table; Feedback ignores duty. NULL means missing. */
-    JointMapping mapping;               /**< Unconfigured until the CAD formula exists. */
+    JointMapping mapping;               /**< Derived once from endpoints + CAD, not hand-entered. */
+    ServoJointLimits limits;            /**< Separate from mapping availability. */
 } ServoJointConfiguration;
 
 typedef struct {
@@ -23,7 +37,7 @@ typedef struct {
 
 /** Clearance inward from each labelled physical stop, in servo-angle degrees.
  * HOME/OTHER are capture labels, not necessarily the numerical minimum/maximum.
- * These margins will be applied to measured endpoints by the command-limit path.
+ * Startup applies these margins to the measured endpoints for future commands.
  * They do not clamp feedback readings or establish the endpoints themselves.
  */
 typedef struct {
@@ -36,6 +50,15 @@ extern "C" {
 #endif
 extern const ServoConfiguration ROBOT_SERVO_CONFIGURATION;
 extern const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT];
+
+/** Build the application's installed configuration once at startup (no hardware).
+ * Uses ROBOT_SERVO_CONFIGURATION, ROBOT_INSTALLED_ENDPOINTS, ROBOT_GEOMETRY and
+ * ROBOT_JOINT_CLEARANCES. Returns the number of available mappings; NULL returns 0.
+ * Missing/mismatched data leave that mapping unavailable; V/a can still be read.
+ * Bad clearances leave only command limits unavailable. Keep *out alive and
+ * unchanged while Feedback uses it; rerun at next startup after recapturing.
+ */
+unsigned int servo_configuration_prepare(ServoConfiguration *out);
 #ifdef __cplusplus
 }
 #endif

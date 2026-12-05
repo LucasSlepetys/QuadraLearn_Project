@@ -1,7 +1,7 @@
 /*
  * Endpoint-capture application: sample, preview / accept, then report to the PC.
  * bench/main.cpp selects this application and calls its initialize/update functions.
- * Shared Feedback supplies voltage and physical a; q mapping is still unavailable.
+ * Shared Feedback also calculates q; this capture UI still uses only voltage/a.
  * Capture and timing are bench-only. No ServoOutput, PWM or walking calls exist here.
  * Diagram: 10 capture flow; 11 files, sampling settings and timing checks.
  */
@@ -28,6 +28,7 @@ static const char *problem_names[] = {
     "ADC_READ", "INVALID_SAMPLE", "OUTSIDE_CALIBRATION", "MAPPING_CONVERSION"
 };
 static FeedbackDiagnosticSnapshot readings;
+static ServoConfiguration installed_servos; //Lives as long as Feedback uses it.
 static LegId selected_leg = LEG_FL;
 static uint32_t session;
 static uint64_t last_live_us;
@@ -240,8 +241,9 @@ void endpoint_capture_app_initialize(void)
 {
     session = esp_random();
     communication_initialize(BENCH_UART_BAUD);
-    servo_feedback_initialize(&ROBOT_FEEDBACK_SETTINGS,&ROBOT_SERVO_CONFIGURATION);
-    endpoint_capture_initialize(&ROBOT_SERVO_CONFIGURATION,ROBOT_INSTALLED_ENDPOINTS);
+    servo_configuration_prepare(&installed_servos); //Saved endpoints + CAD references.
+    servo_feedback_initialize(&ROBOT_FEEDBACK_SETTINGS,&installed_servos);
+    endpoint_capture_initialize(&installed_servos,ROBOT_INSTALLED_ENDPOINTS);
 }
 
 void endpoint_capture_app_update(void)

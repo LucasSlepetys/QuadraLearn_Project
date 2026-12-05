@@ -23,6 +23,7 @@ $sources = @(
     (Join-Path $libRoot 'Configuration\src\servo_configuration.cpp'),
     (Join-Path $libRoot 'Configuration\src\hardware_settings.cpp'),
     (Join-Path $libRoot 'Configuration\src\installed_endpoints.cpp'),
+    (Join-Path $libRoot 'Configuration\src\robot_geometry.cpp'),
     (Join-Path $jsonRoot 'cJSON.c')
 )
 $out = Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Capture-' + [guid]::NewGuid().ToString('N'))

@@ -94,6 +94,7 @@ extern "C" {
 #endif
 
 /** Initialize once at startup; references must stay valid and unchanged while running.
+ * Pass the application's ServoConfiguration built by servo_configuration_prepare().
  * Configures usable ADC channels without taking samples. Missing tables/mappings
  * do not prevent voltage acquisition. No PWM action, even on failure. FB01/FB26.
  */

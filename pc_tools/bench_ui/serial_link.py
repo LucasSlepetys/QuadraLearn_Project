@@ -16,7 +16,8 @@ def list_ports():
 
 
 class SerialLink:
-    def __init__(self):
+    def __init__(self, module="calibration"):
+        self.module = module  # Existing calibration callers keep their original protocol.
         self.port = None
         self.rx = bytearray()
         self.tx = bytearray()
@@ -51,7 +52,7 @@ class SerialLink:
         request_id = self.next_id
         self.next_id = 1 if request_id >= 2147483647 else request_id + 1
         message = dict(version=1, type="request", id=request_id,
-                       module="calibration", command=command, params=params or {})
+                       module=self.module, command=command, params=params or {})
         self.tx.extend((json.dumps(message, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
         self.pending = (request_id, command, time.monotonic())
         return request_id
@@ -70,7 +71,7 @@ class SerialLink:
                     message = json.loads(raw)
                 except (ValueError, UnicodeDecodeError):
                     continue
-                if not isinstance(message, dict) or message.get("module") != "calibration":
+                if not isinstance(message, dict) or message.get("module") != self.module:
                     continue
                 if message.get("version") != 1:
                     raise ValueError("Unsupported bench protocol version. Use matching firmware and Python files.")

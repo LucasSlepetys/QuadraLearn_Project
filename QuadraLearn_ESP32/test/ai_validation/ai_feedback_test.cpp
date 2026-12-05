@@ -1,7 +1,7 @@
 /*
  * AI VALIDATION ONLY: desktop checks with synthetic voltages and a fake ADC.
  * This file never accesses a robot. It can be deleted with this test folder.
- * A second build substitutes an explicitly fake CAD conversion to exercise q paths.
+ * Real mapped q paths are checked separately in ai_joint_mapping_test.cpp.
  * Passing proves software behaviour, not physical pins, calibration or CAD mapping.
  */
 #include "servo_feedback.h"
@@ -20,8 +20,6 @@ static double mock_voltage[12];
 static uint64_t mock_time;
 static int read_failure[12];
 static FeedbackProblem setup_failure[12];
-static int fake_mapping_failure;
-static int fake_mapping_nan;
 
 static void check(int condition, const char *description)
 {
@@ -56,16 +54,6 @@ int feedback_adc_read(int pin, double *V, uint64_t *at_us)
     return 1;
 }
 
-#ifdef AI_FAKE_CAD_MAPPING
-//Test-only replacement, deliberately unrelated to the robot's actual CAD model.
-int joint_mapping_is_available(const JointMapping *) { return 1; }
-JointMappingResult joint_angle_from_servo(const JointMapping *, double a, double *q)
-{
-    if (fake_mapping_failure) return JOINT_MAPPING_CONVERSION_FAILED;
-    *q = fake_mapping_nan ? NAN : a / 100.0;
-    return JOINT_MAPPING_OK;
-}
-#endif
 
 static const ServoCalibrationPoint example_table[] = {{0, 0, NAN}, {40, 2, NAN}, {80, 4, NAN}};
 static FeedbackSettings settings;
@@ -79,7 +67,6 @@ static void arrange(unsigned int N, int channels)
     memset(&servos, 0, sizeof(servos));
     memset(read_failure, 0, sizeof(read_failure));
     memset(setup_failure, 0, sizeof(setup_failure));
-    fake_mapping_failure = fake_mapping_nan = 0;
     for (int i = 0; i < 12; i++) {
         settings.gpio[i / 3][i % 3] = i < channels ? 100 + i : FEEDBACK_GPIO_UNCONFIGURED;
         servos.joint[i / 3][i % 3].feedback.points = example_table;
@@ -171,16 +158,11 @@ static void test_window_and_failure(void)
     check(near(d.joint[0][0].servo_angle_deg, 40), "Mean voltage is interpolated into physical a");
     check(d.joint[0][0].servo_angle_at_us == 1016, "Angle time is floor(mean(actual sample times)), not update time or midpoint");
     check(d.joint[0][0].oldest_sample_at_us == 1000 && d.joint[0][0].newest_sample_at_us == 1040, "Diagnostics preserve the contributing time bounds");
-#ifdef AI_FAKE_CAD_MAPPING
-    check(q.joint[0][0].quality == MEASUREMENT_VALID && near(q.joint[0][0].value_rad, .4), "Synthetic mapping result reaches the q snapshot");
-    check(q.joint[0][0].sampled_at_us == 1016, "q uses the same centre time as its contributing physical angle");
-#else
     check(q.joint[0][0].quality == MEASUREMENT_UNAVAILABLE && d.joint[0][0].problem == FEEDBACK_PROBLEM_MAPPING_MISSING,
-          "Production mapping stays unavailable while physical a remains valid");
+          "Unprepared mapping stays unavailable while physical a remains valid");
     double output = 7;
     check(joint_angle_from_servo(&servos.joint[0][0].mapping, 40, &output) == JOINT_MAPPING_UNAVAILABLE && output == 7,
-          "The real pending CAD mapper must never invent a value");
-#endif
+          "An unconfigured CAD mapper must never invent a value");
     sample(400, 1100, 4);
     check(near(d.joint[0][0].mean_voltage_V, 3) && near(d.joint[0][0].min_voltage_V, 2) && near(d.joint[0][0].max_voltage_V, 4), "Moving average replaces the oldest sample instead of batching");
     check(d.joint[0][0].servo_angle_at_us == 1050 && near(d.joint[0][0].servo_angle_deg, 60), "Rolling-window angle and centre time update together");
@@ -191,19 +173,12 @@ static void test_window_and_failure(void)
     for (int i = 0; i < 8; i++) snapshots();
     check(reads == 4 && d.joint[0][0].newest_sample_at_us == 1100, "Getters neither acquire nor restamp measurements");
     check(d.joint[0][0].servo_angle_deg == saved_d.joint[0][0].servo_angle_deg, "Getters copy cached values without clearing them");
-#ifdef AI_FAKE_CAD_MAPPING
-    check(q.joint[0][0].value_rad == saved.joint[0][0].value_rad, "Mutating a caller copy cannot change private Feedback state");
-#endif
     read_failure[0] = 1;
     sample(500, 1200, 2);
     check(d.joint[0][0].samples_collected == 0 && d.joint[0][0].problem == FEEDBACK_PROBLEM_ADC_READ, "Read failure empties only the affected averaging window");
     check(q.joint[0][0].quality == MEASUREMENT_READ_ERROR, "Read failure invalidates q immediately");
     check(d.joint[0][0].servo_angle_deg == saved_d.joint[0][0].servo_angle_deg && d.joint[0][0].servo_angle_at_us == saved_d.joint[0][0].servo_angle_at_us,
           "Retained physical angle must keep its own old time");
-#ifdef AI_FAKE_CAD_MAPPING
-    check(q.joint[0][0].value_rad == saved.joint[0][0].value_rad && q.joint[0][0].sampled_at_us == saved.joint[0][0].sampled_at_us,
-          "Read failure preserves old q/time while marking them invalid");
-#endif
     read_failure[0] = 0;
     sample(600, 1300, 1);
     sample(700, 1400, 1);
@@ -252,32 +227,13 @@ static void test_conversions(void)
     servo_feedback_initialize(&settings,&servos);
     sample(100,1000,1);
     check(d.joint[0][0].problem==FEEDBACK_PROBLEM_CALIBRATION_INVALID, "Malformed calibration is reported without blocking voltage reads");
-#ifdef AI_FAKE_CAD_MAPPING
-    arrange(1,1);
-    servo_feedback_initialize(&settings,&servos);
-    sample(100,1000,2);
-    double old_q=q.joint[0][0].value_rad;
-    fake_mapping_failure=1;
-    sample(200,1100,3);
-    check(q.joint[0][0].value_rad==old_q && q.joint[0][0].sampled_at_us==1000 && q.joint[0][0].quality==MEASUREMENT_CONVERSION_ERROR,
-          "A failed CAD conversion keeps old q/time while physical a can update");
-    check(d.joint[0][0].servo_angle_quality==MEASUREMENT_VALID, "Mapping failure must not invalidate a valid physical angle");
-    fake_mapping_failure=0;
-    fake_mapping_nan=1;
-    sample(300,1200,3);
-    check(q.joint[0][0].quality==MEASUREMENT_CONVERSION_ERROR, "Even a mapping success code cannot publish NaN as valid q");
-#endif
 }
 
 static void test_scheduling_and_timing(void)
 {
     arrange(1,12);
     FeedbackInitCode result=servo_feedback_initialize(&settings,&servos);
-#ifdef AI_FAKE_CAD_MAPPING
-    check(result==FEEDBACK_READY,"Complete synthetic setup returns READY without taking initial samples");
-#else
-    check(result==FEEDBACK_PARTIAL,"Missing real CAD mapping is visible in the setup result");
-#endif
+    check(result==FEEDBACK_PARTIAL,"Unconfigured mapping is visible in the setup result");
     for(int i=0;i<12;i++) {
         servo_feedback_update(1000);
         check(reads==i+1 && order[i]==i,"Round-robin acquisition handles one joint per call fairly");
@@ -319,7 +275,7 @@ static void test_installed_configuration(void)
         {"S07", "S08", "S09"}, {"S10", "S11", "S12"}
     };
     const int feedback_pins[LEG_COUNT][JOINT_COUNT] = {
-        {4, 5, 6}, {1, 2, 11}, {17, 8, 9}, {20, 19, 12}
+        {4, 5, 6}, {1, 2, 11}, {20, 8, 9}, {17, 19, 12}
     };
     const int pwm_pins[LEG_COUNT][JOINT_COUNT] = {
         {7, 15, 16}, {42, 41, 40}, {18, 3, 46}, {45, 48, 47}
@@ -332,11 +288,11 @@ static void test_installed_configuration(void)
         check(servo->servo_id != NULL && strcmp(servo->servo_id, ids[leg][joint]) == 0,
               "Installed servo ID matches the new spreadsheet assignment");
         check(ROBOT_FEEDBACK_SETTINGS.gpio[leg][joint] == feedback_pins[leg][joint],
-              "Feedback pin matches the confirmed table without another swap");
+              "Feedback pin includes the user-confirmed rear hip-roll swap");
         check(ROBOT_SERVO_PWM_GPIO[leg][joint] == pwm_pins[leg][joint],
               "Stored PWM pin matches the table; no output is enabled");
         check(servo->mapping.type == JOINT_MAPPING_UNCONFIGURED,
-              "Importing servo data must not invent a CAD mapping");
+              "Source tables remain unchanged; startup builds mappings separately");
         check(servo_calibration_is_valid(calibration) && calibration->point_count == 19,
               "Each supplied table contains 19 usable feedback calibration rows");
         for (unsigned int i = 0; i < calibration->point_count; i++) {
@@ -362,7 +318,7 @@ static void test_installed_configuration(void)
               "A voltage above the measured table cannot produce an extrapolated angle");
     }
 
-    //The agreed bench acquisition settings now start ADC; CAD mapping is still pending.
+    //Raw source configuration has no derived mappings until prepare() is called.
     check(ROBOT_FEEDBACK_SETTINGS.adc_resolution_bits == 12 &&
           ROBOT_FEEDBACK_SETTINGS.adc_attenuation == FEEDBACK_ADC_ATTENUATION_12_DB &&
           ROBOT_FEEDBACK_SETTINGS.sample_period_us == 10000 && ROBOT_FEEDBACK_SETTINGS.average_count == 8,
@@ -370,11 +326,7 @@ static void test_installed_configuration(void)
     FeedbackSettings bench_settings = ROBOT_FEEDBACK_SETTINGS;
     for (int l = 0; l < 4; l++) for (int j = 0; j < 3; j++) bench_settings.gpio[l][j] = 100 + l * 3 + j;
     FeedbackInitCode initialized = servo_feedback_initialize(&bench_settings, &ROBOT_SERVO_CONFIGURATION);
-#ifdef AI_FAKE_CAD_MAPPING
-    check(initialized == FEEDBACK_READY, "Synthetic mapping completes the configured test setup");
-#else
-    check(initialized == FEEDBACK_PARTIAL, "Configured ADC and tables work while CAD mappings remain unconfigured");
-#endif
+    check(initialized == FEEDBACK_PARTIAL, "Configured ADC and tables work with an unprepared source configuration");
     check(reads == 0 && configurations == 12, "Initialize configures channels without taking samples");
     servo_feedback_update(1000000);
     check(reads == 1, "One scheduled call takes only one ADC sample");
@@ -393,11 +345,9 @@ static void test_installed_configuration(void)
         check(d.joint[leg][joint].servo_angle_quality == MEASUREMENT_VALID
               && near(d.joint[leg][joint].servo_angle_deg, 90),
               "All twelve actual calibration tables work through the averaging service");
-#ifndef AI_FAKE_CAD_MAPPING
         check(q.joint[leg][joint].quality == MEASUREMENT_UNAVAILABLE
               && d.joint[leg][joint].problem == FEEDBACK_PROBLEM_MAPPING_MISSING,
-              "Real mapping stays unavailable even after a valid calibrated angle is published");
-#endif
+              "Unprepared mapping stays unavailable after a valid calibrated angle is published");
     }
 }
 
@@ -408,11 +358,7 @@ int main(void)
     test_window_and_failure();
     test_conversions();
     test_scheduling_and_timing();
-#ifdef AI_FAKE_CAD_MAPPING
-    printf("AI HOST PASS: %d checks (synthetic CAD mapping for q-path coverage).\n",checks);
-#else
-    printf("AI HOST PASS: %d checks (production CAD mapping remains unavailable).\n",checks);
-#endif
+    printf("AI HOST PASS: %d checks (unconfigured mapping and Feedback regression).\n",checks);
     puts("Host-only: imported data and software checked; no hardware, PWM or physical CAD mapping tested.");
     return 0;
 }

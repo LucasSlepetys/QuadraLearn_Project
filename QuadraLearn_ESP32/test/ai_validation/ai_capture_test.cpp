@@ -46,7 +46,12 @@ static unsigned int start(void)
     check(eq(endpoint_capture_request(LEG_FR,CAPTURE_HOME,1000000),"OK"),"request HOME");
     return endpoint_capture_preview()->preview_id;
 }
-static void reset(void) { endpoint_capture_initialize(&ROBOT_SERVO_CONFIGURATION,ROBOT_INSTALLED_ENDPOINTS); }
+static void reset(void)
+{
+    //An empty test fixture stays empty even after real endpoints have been captured.
+    InstalledJointEndpoints empty[LEG_COUNT][JOINT_COUNT] = {};
+    endpoint_capture_initialize(&ROBOT_SERVO_CONFIGURATION,empty);
+}
 static void capture_tests(void)
 {
     reset();
@@ -95,8 +100,9 @@ static void capture_tests(void)
     check(eq(endpoint_capture_preview()->code,"VOLTAGE_OR_ANGLE_INVALID"),"no capture outside calibration");
     start(); endpoint_capture_update(&d,999999,100000,2000000);
     check(eq(endpoint_capture_preview()->code,"CLOCK_RESTARTED"),"clock cannot go backwards");
-    InstalledJointEndpoints stored[4][3];
-    memcpy(stored,ROBOT_INSTALLED_ENDPOINTS,sizeof(stored));
+    InstalledJointEndpoints stored[4][3] = {};
+    for (int l=0;l<4;l++) for (int j=0;j<3;j++)
+        stored[l][j].servo_id=ROBOT_SERVO_CONFIGURATION.joint[l][j].servo_id;
     stored[0][0].home={1,1.5}; stored[0][1].home={1,99}; stored[0][2].servo_id="wrong"; stored[0][2].home={1,1.5};
     endpoint_capture_initialize(&ROBOT_SERVO_CONFIGURATION,stored);
     check(endpoint_capture_records()[0][0].home.recorded,"matching installed record loads");

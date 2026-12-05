@@ -1,5 +1,5 @@
 # AI VALIDATION ONLY. Optional, removable; not a user calibration/bench program.
-# Builds mock-ADC desktop checks twice: real pending mapper, then synthetic mapper.
+# Checks ADC scheduling, tables and unavailable mappings; mapped q has its own test.
 # It does not open serial ports, upload firmware or move servos.
 param([string]$CppCompiler = '')
 $ErrorActionPreference = 'Stop'
@@ -20,7 +20,10 @@ $sources = @(
     (Join-Path $libraryRoot 'Feedback\src\servo_feedback.cpp'),
     (Join-Path $libraryRoot 'ServoSupport\src\servo_calibration.cpp'),
     (Join-Path $libraryRoot 'Configuration\src\servo_configuration.cpp'),
-    (Join-Path $libraryRoot 'Configuration\src\hardware_settings.cpp')
+    (Join-Path $libraryRoot 'Configuration\src\hardware_settings.cpp'),
+    (Join-Path $libraryRoot 'Configuration\src\installed_endpoints.cpp'),
+    (Join-Path $libraryRoot 'Configuration\src\robot_geometry.cpp'),
+    (Join-Path $libraryRoot 'ServoSupport\src\joint_mapping.cpp')
 )
 $testBuild = Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Feedback-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testBuild | Out-Null
@@ -28,14 +31,11 @@ $savedPath = $env:PATH
 try {
     # Compiler DLLs take priority over Conda's DLLs.
     $env:PATH = (Split-Path -Parent $CppCompiler) + ';' + $savedPath
-    foreach ($synthetic in @($false, $true)) {
-        $extra = @(if ($synthetic) { '-DAI_FAKE_CAD_MAPPING' } else { Join-Path $libraryRoot 'ServoSupport\src\joint_mapping.cpp' })
-        $binary = Join-Path $testBuild ('feedback-' + $synthetic + '.exe')
-        & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources @extra '-o' $binary
-        if ($LASTEXITCODE -ne 0) { throw 'AI Feedback test compilation failed; see compiler output above.' }
-        & $binary
-        if ($LASTEXITCODE -ne 0) { throw 'AI Feedback behaviour check failed; see the named assertion above.' }
-    }
+    $binary = Join-Path $testBuild 'feedback.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources '-o' $binary
+    if ($LASTEXITCODE -ne 0) { throw 'AI Feedback test compilation failed; see compiler output above.' }
+    & $binary
+    if ($LASTEXITCODE -ne 0) { throw 'AI Feedback behaviour check failed; see the named assertion above.' }
 } finally {
     $env:PATH = $savedPath
 }

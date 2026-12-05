@@ -2,9 +2,19 @@
  * Measured servo tables and installed IDs from the supplied spreadsheets.
  * Each row stores physical angle a [deg], filtered feedback [V], and PWM [%].
  * Feedback uses only a and V; PWM data is reserved for the output service.
- * Chosen stop clearances are below; CAD mapping and captured endpoints remain to add.
+ * Startup derives mappings and command limits from the saved endpoints and CAD.
  */
 #include "servo_configuration.h"
+#include "installed_endpoints.h"
+#include "robot_geometry.h"
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+static const JointMapping UNCONFIGURED_MAPPING = {
+    JOINT_MAPPING_UNCONFIGURED, NAN, NAN, NAN, 0, 0, 0, NAN
+};
+static const ServoJointLimits UNCONFIGURED_LIMITS = {0, NAN, NAN, NAN, NAN};
 
 //Source: Servo_Calibration.xlsm, matching servo sheet, rows 3..21.
 //All tables were measured at 50 Hz; this is calibration data, not a PWM command.
@@ -289,34 +299,79 @@ static const ServoCalibrationPoint S12_CALIBRATION[] = {
 const ServoConfiguration ROBOT_SERVO_CONFIGURATION = {
     {
         { //FL: hip roll, hip pitch, knee pitch.
-            {"S13", {S13_CALIBRATION, sizeof(S13_CALIBRATION) / sizeof(S13_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S14", {S14_CALIBRATION, sizeof(S14_CALIBRATION) / sizeof(S14_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S03", {S03_CALIBRATION, sizeof(S03_CALIBRATION) / sizeof(S03_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S13", {S13_CALIBRATION, sizeof(S13_CALIBRATION) / sizeof(S13_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S14", {S14_CALIBRATION, sizeof(S14_CALIBRATION) / sizeof(S14_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S03", {S03_CALIBRATION, sizeof(S03_CALIBRATION) / sizeof(S03_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
         },
         { //FR: hip roll, hip pitch, knee pitch.
-            {"S04", {S04_CALIBRATION, sizeof(S04_CALIBRATION) / sizeof(S04_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S05", {S05_CALIBRATION, sizeof(S05_CALIBRATION) / sizeof(S05_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S06", {S06_CALIBRATION, sizeof(S06_CALIBRATION) / sizeof(S06_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S04", {S04_CALIBRATION, sizeof(S04_CALIBRATION) / sizeof(S04_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S05", {S05_CALIBRATION, sizeof(S05_CALIBRATION) / sizeof(S05_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S06", {S06_CALIBRATION, sizeof(S06_CALIBRATION) / sizeof(S06_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
         },
         { //RL: hip roll, hip pitch, knee pitch.
-            {"S07", {S07_CALIBRATION, sizeof(S07_CALIBRATION) / sizeof(S07_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S08", {S08_CALIBRATION, sizeof(S08_CALIBRATION) / sizeof(S08_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S09", {S09_CALIBRATION, sizeof(S09_CALIBRATION) / sizeof(S09_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S07", {S07_CALIBRATION, sizeof(S07_CALIBRATION) / sizeof(S07_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S08", {S08_CALIBRATION, sizeof(S08_CALIBRATION) / sizeof(S08_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S09", {S09_CALIBRATION, sizeof(S09_CALIBRATION) / sizeof(S09_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
         },
         { //RR: hip roll, hip pitch, knee pitch.
-            {"S10", {S10_CALIBRATION, sizeof(S10_CALIBRATION) / sizeof(S10_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S11", {S11_CALIBRATION, sizeof(S11_CALIBRATION) / sizeof(S11_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
-            {"S12", {S12_CALIBRATION, sizeof(S12_CALIBRATION) / sizeof(S12_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S10", {S10_CALIBRATION, sizeof(S10_CALIBRATION) / sizeof(S10_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S11", {S11_CALIBRATION, sizeof(S11_CALIBRATION) / sizeof(S11_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
+            {"S12", {S12_CALIBRATION, sizeof(S12_CALIBRATION) / sizeof(S12_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS},
         },
     },
     50 //Frequency used for every PWM calibration table [Hz].
 };
 
 //Confirmed clearances [physical servo deg]: {HOME, OTHER}, inward from each stop.
-//Rows FL/FR/RL/RR; columns hip roll, hip pitch, knee pitch. No captured bounds yet.
+//Rows FL/FR/RL/RR; columns hip roll, hip pitch, knee pitch.
 const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT] = {
     {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FL.
     {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FR.
     {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //RL.
     {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}  //RR.
 };
+
+static void prepare_limits(ServoJointConfiguration *servo, double a_other,
+                           const ServoJointClearance *clearance)
+{
+    double a_0 = servo->mapping.servo_home_deg;
+    int s_a = servo->mapping.servo_away_sign;
+    if (!isfinite(clearance->home_deg) || !isfinite(clearance->other_deg)
+        || clearance->home_deg < 0 || clearance->other_deg < 0
+        || clearance->home_deg + clearance->other_deg >= fabs(a_other - a_0)) return;
+
+    //Move inward from each labelled stop; HOME is not necessarily the minimum.
+    double a_H = a_0 + s_a * clearance->home_deg;
+    double a_O = a_other - s_a * clearance->other_deg;
+    ServoJointLimits limits = {0, fmin(a_H, a_O), fmax(a_H, a_O), NAN, NAN};
+    if (joint_limits_from_servo_limits(&servo->mapping, limits.servo_min_deg,
+        limits.servo_max_deg, &limits.joint_min_rad, &limits.joint_max_rad) != JOINT_MAPPING_OK) return;
+    limits.available = 1;
+    servo->limits = limits;
+}
+
+unsigned int servo_configuration_prepare(ServoConfiguration *out)
+{
+    if (out == NULL) return 0;
+    *out = ROBOT_SERVO_CONFIGURATION; //Tables remain shared; derived fields start unknown.
+    unsigned int mapped = 0;
+    for (int leg = 0; leg < LEG_COUNT; leg++) for (int joint = 0; joint < JOINT_COUNT; joint++) {
+        ServoJointConfiguration *servo = &out->joint[leg][joint];
+        const InstalledJointEndpoints *endpoints = &ROBOT_INSTALLED_ENDPOINTS[leg][joint];
+        const JointCadReference *cad = &ROBOT_GEOMETRY.joint[leg][joint];
+        if (servo->servo_id == NULL || endpoints->servo_id == NULL
+            || strcmp(servo->servo_id, endpoints->servo_id) != 0
+            || !endpoints->home.recorded || !endpoints->other.recorded || !cad->verified) continue;
+
+        double a_0, a_other;
+        if (!servo_angle_from_feedback(&servo->feedback, endpoints->home.voltage_V, &a_0)
+            || !servo_angle_from_feedback(&servo->feedback, endpoints->other.voltage_V, &a_other)) continue;
+        if (joint_mapping_initialize(&servo->mapping, a_0, a_other,
+            cad->cad_home_rad, cad->model_home_rad, cad->cad_away_sign,
+            cad->model_away_sign, cad->servo_to_cad_ratio) != JOINT_MAPPING_OK) continue;
+
+        mapped++;
+        prepare_limits(servo, a_other, &ROBOT_JOINT_CLEARANCES[leg][joint]);
+    }
+    return mapped;
+}
