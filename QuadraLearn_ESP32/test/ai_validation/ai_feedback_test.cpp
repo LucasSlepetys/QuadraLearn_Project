@@ -312,6 +312,7 @@ static void test_scheduling_and_timing(void)
 
 static void test_installed_configuration(void)
 {
+    arrange(8, 12); //Clear failures left by earlier synthetic cases.
     //Check the two supplied assignment sheets, including S13/S14 and the corrected pins.
     const char *ids[LEG_COUNT][JOINT_COUNT] = {
         {"S13", "S14", "S03"}, {"S04", "S05", "S06"},
@@ -361,11 +362,22 @@ static void test_installed_configuration(void)
               "A voltage above the measured table cannot produce an extrapolated angle");
     }
 
-    //Pins and tables alone must not silently choose ADC or averaging settings.
-    check(servo_feedback_initialize(&ROBOT_FEEDBACK_SETTINGS, &ROBOT_SERVO_CONFIGURATION) == FEEDBACK_INVALID_SETTINGS,
-          "Unchosen ADC and sampling settings keep the real configuration inactive");
+    //The agreed bench acquisition settings now start ADC; CAD mapping is still pending.
+    check(ROBOT_FEEDBACK_SETTINGS.adc_resolution_bits == 12 &&
+          ROBOT_FEEDBACK_SETTINGS.adc_attenuation == FEEDBACK_ADC_ATTENUATION_12_DB &&
+          ROBOT_FEEDBACK_SETTINGS.sample_period_us == 10000 && ROBOT_FEEDBACK_SETTINGS.average_count == 8,
+          "Configured acquisition matches the approved starting settings");
+    FeedbackSettings bench_settings = ROBOT_FEEDBACK_SETTINGS;
+    for (int l = 0; l < 4; l++) for (int j = 0; j < 3; j++) bench_settings.gpio[l][j] = 100 + l * 3 + j;
+    FeedbackInitCode initialized = servo_feedback_initialize(&bench_settings, &ROBOT_SERVO_CONFIGURATION);
+#ifdef AI_FAKE_CAD_MAPPING
+    check(initialized == FEEDBACK_READY, "Synthetic mapping completes the configured test setup");
+#else
+    check(initialized == FEEDBACK_PARTIAL, "Configured ADC and tables work while CAD mappings remain unconfigured");
+#endif
+    check(reads == 0 && configurations == 12, "Initialize configures channels without taking samples");
     servo_feedback_update(1000000);
-    check(reads == 0 && configurations == 0, "Importing data must not start ADC reads");
+    check(reads == 1, "One scheduled call takes only one ADC sample");
 
     //Use the actual tables with a fake ADC: all a values work while real q remains unavailable.
     arrange(3, 12);
