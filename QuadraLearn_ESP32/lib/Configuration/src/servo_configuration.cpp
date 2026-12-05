@@ -1,0 +1,322 @@
+/*
+ * Measured servo tables and installed IDs from the supplied spreadsheets.
+ * Each row stores physical angle a [deg], filtered feedback [V], and PWM [%].
+ * Feedback uses only a and V; PWM data is reserved for the output service.
+ * Chosen stop clearances are below; CAD mapping and captured endpoints remain to add.
+ */
+#include "servo_configuration.h"
+
+//Source: Servo_Calibration.xlsm, matching servo sheet, rows 3..21.
+//All tables were measured at 50 Hz; this is calibration data, not a PWM command.
+static const ServoCalibrationPoint S13_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.095, 1.7},
+    {10.0, 0.23, 2.3},
+    {20.0, 0.38, 2.9},
+    {30.0, 0.53, 3.4},
+    {40.0, 0.67, 3.9},
+    {50.0, 0.81, 4.4},
+    {60.0, 0.97, 5.0},
+    {70.0, 1.13, 5.5},
+    {80.0, 1.26, 6.0},
+    {90.0, 1.44, 6.5},
+    {100.0, 1.58, 7.0},
+    {110.0, 1.75, 7.6},
+    {120.0, 1.89, 8.1},
+    {130.0, 2.06, 8.7},
+    {140.0, 2.2, 9.2},
+    {150.0, 2.37, 9.8},
+    {160.0, 2.52, 10.3},
+    {170.0, 2.68, 10.8},
+    {180.0, 2.84, 11.4},
+};
+
+//S14 reaches 3.25 V: verify the installed range against the ADC range.
+static const ServoCalibrationPoint S14_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.1735, 1.8},
+    {10.0, 0.332, 2.3},
+    {20.0, 0.51, 2.9},
+    {30.0, 0.68, 3.4},
+    {40.0, 0.84, 3.9},
+    {50.0, 1.0, 4.4},
+    {60.0, 1.185, 5.0},
+    {70.0, 1.35, 5.5},
+    {80.0, 1.53, 6.1},
+    {90.0, 1.715, 6.7},
+    {100.0, 1.88, 7.2},
+    {110.0, 2.03, 7.7},
+    {120.0, 2.225, 8.3},
+    {130.0, 2.375, 8.8},
+    {140.0, 2.55, 9.4},
+    {150.0, 2.765, 9.9},
+    {160.0, 2.935, 10.5},
+    {170.0, 3.0, 11.0},
+    {180.0, 3.25, 11.5},
+};
+
+static const ServoCalibrationPoint S03_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.34, 2.7},
+    {30.0, 0.5, 3.3},
+    {40.0, 0.65, 3.8},
+    {50.0, 0.78, 4.3},
+    {60.0, 0.9, 4.8},
+    {70.0, 1.05, 5.3},
+    {80.0, 1.21, 5.9},
+    {90.0, 1.37, 6.4},
+    {100.0, 1.53, 7.0},
+    {110.0, 1.69, 7.5},
+    {120.0, 1.85, 8.1},
+    {130.0, 2.01, 8.7},
+    {140.0, 2.17, 9.3},
+    {150.0, 2.33, 9.8},
+    {160.0, 2.47, 10.3},
+    {170.0, 2.61, 10.8},
+    {180.0, 2.77, 11.4},
+};
+
+static const ServoCalibrationPoint S04_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.05, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.34, 2.9},
+    {30.0, 0.48, 3.4},
+    {40.0, 0.64, 3.9},
+    {50.0, 0.8, 4.4},
+    {60.0, 0.93, 5.0},
+    {70.0, 1.1, 5.5},
+    {80.0, 1.25, 6.0},
+    {90.0, 1.41, 6.6},
+    {100.0, 1.57, 7.1},
+    {110.0, 1.71, 7.6},
+    {120.0, 1.86, 8.2},
+    {130.0, 2.01, 8.7},
+    {140.0, 2.17, 9.2},
+    {150.0, 2.3, 9.7},
+    {160.0, 2.47, 10.3},
+    {170.0, 2.61, 10.8},
+    {180.0, 2.77, 11.4},
+};
+
+static const ServoCalibrationPoint S05_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.06, 1.8},
+    {10.0, 0.19, 2.3},
+    {20.0, 0.335, 2.8},
+    {30.0, 0.48, 3.4},
+    {40.0, 0.65, 4.0},
+    {50.0, 0.8, 4.5},
+    {60.0, 0.96, 5.1},
+    {70.0, 1.13, 5.6},
+    {80.0, 1.29, 6.2},
+    {90.0, 1.45, 6.7},
+    {100.0, 1.59, 7.2},
+    {110.0, 1.74, 7.8},
+    {120.0, 1.89, 8.2},
+    {130.0, 2.03, 8.8},
+    {140.0, 2.17, 9.3},
+    {150.0, 2.33, 9.8},
+    {160.0, 2.49, 10.4},
+    {170.0, 2.65, 10.9},
+    {180.0, 2.81, 11.5},
+};
+
+static const ServoCalibrationPoint S06_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.32, 2.8},
+    {30.0, 0.48, 3.3},
+    {40.0, 0.64, 3.9},
+    {50.0, 0.8, 4.4},
+    {60.0, 0.92, 4.9},
+    {70.0, 1.115, 5.5},
+    {80.0, 1.27, 6.0},
+    {90.0, 1.42, 6.6},
+    {100.0, 1.57, 7.1},
+    {110.0, 1.725, 7.6},
+    {120.0, 1.89, 8.1},
+    {130.0, 2.03, 8.6},
+    {140.0, 2.17, 9.2},
+    {150.0, 2.35, 9.8},
+    {160.0, 2.49, 10.3},
+    {170.0, 2.65, 10.8},
+    {180.0, 2.77, 11.3},
+};
+
+static const ServoCalibrationPoint S07_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.4},
+    {20.0, 0.36, 2.9},
+    {30.0, 0.52, 3.5},
+    {40.0, 0.64, 4.0},
+    {50.0, 0.8, 4.5},
+    {60.0, 0.96, 5.1},
+    {70.0, 1.13, 5.6},
+    {80.0, 1.29, 6.2},
+    {90.0, 1.45, 6.7},
+    {100.0, 1.61, 7.3},
+    {110.0, 1.77, 7.9},
+    {120.0, 1.91, 8.4},
+    {130.0, 2.09, 8.9},
+    {140.0, 2.23, 9.5},
+    {150.0, 2.37, 10.0},
+    {160.0, 2.53, 10.5},
+    {170.0, 2.67, 11.1},
+    {180.0, 2.83, 11.6},
+};
+
+static const ServoCalibrationPoint S08_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.34, 2.9},
+    {30.0, 0.48, 3.3},
+    {40.0, 0.61, 3.8},
+    {50.0, 0.76, 4.4},
+    {60.0, 0.925, 5.0},
+    {70.0, 1.09, 5.4},
+    {80.0, 1.25, 6.0},
+    {90.0, 1.42, 6.6},
+    {100.0, 1.61, 7.3},
+    {110.0, 1.77, 7.8},
+    {120.0, 1.93, 8.4},
+    {130.0, 2.09, 9.0},
+    {140.0, 2.25, 9.5},
+    {150.0, 2.41, 10.1},
+    {160.0, 2.55, 10.5},
+    {170.0, 2.69, 11.1},
+    {180.0, 2.85, 11.7},
+};
+
+static const ServoCalibrationPoint S09_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.32, 2.8},
+    {30.0, 0.48, 3.3},
+    {40.0, 0.6, 3.8},
+    {50.0, 0.77, 4.4},
+    {60.0, 0.92, 5.0},
+    {70.0, 1.11, 5.5},
+    {80.0, 1.27, 6.1},
+    {90.0, 1.41, 6.6},
+    {100.0, 1.59, 7.2},
+    {110.0, 1.75, 7.8},
+    {120.0, 1.89, 8.3},
+    {130.0, 2.09, 8.9},
+    {140.0, 2.22, 9.4},
+    {150.0, 2.37, 10.0},
+    {160.0, 2.53, 10.5},
+    {170.0, 2.67, 11.1},
+    {180.0, 2.81, 11.6},
+};
+
+static const ServoCalibrationPoint S10_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.32, 2.8},
+    {30.0, 0.48, 3.3},
+    {40.0, 0.6, 3.8},
+    {50.0, 0.76, 4.3},
+    {60.0, 0.91, 4.8},
+    {70.0, 1.07, 5.3},
+    {80.0, 1.21, 5.9},
+    {90.0, 1.37, 6.4},
+    {100.0, 1.51, 6.9},
+    {110.0, 1.67, 7.4},
+    {120.0, 1.81, 7.9},
+    {130.0, 1.95, 8.4},
+    {140.0, 2.11, 9.0},
+    {150.0, 2.25, 9.5},
+    {160.0, 2.41, 10.1},
+    {170.0, 2.55, 10.6},
+    {180.0, 2.69, 11.1},
+};
+
+static const ServoCalibrationPoint S11_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.34, 2.9},
+    {30.0, 0.48, 3.4},
+    {40.0, 0.64, 3.9},
+    {50.0, 0.8, 4.4},
+    {60.0, 0.96, 5.0},
+    {70.0, 1.13, 5.5},
+    {80.0, 1.29, 6.1},
+    {90.0, 1.44, 6.6},
+    {100.0, 1.57, 7.1},
+    {110.0, 1.73, 7.7},
+    {120.0, 1.85, 8.2},
+    {130.0, 2.01, 8.7},
+    {140.0, 2.17, 9.2},
+    {150.0, 2.31, 9.8},
+    {160.0, 2.47, 10.3},
+    {170.0, 2.61, 10.8},
+    {180.0, 2.77, 11.4},
+};
+
+static const ServoCalibrationPoint S12_CALIBRATION[] = {
+    //a [deg], V [V], duty [%].
+    {0.0, 0.04, 1.8},
+    {10.0, 0.2, 2.3},
+    {20.0, 0.34, 2.9},
+    {30.0, 0.48, 3.4},
+    {40.0, 0.64, 3.9},
+    {50.0, 0.8, 4.5},
+    {60.0, 0.94, 5.0},
+    {70.0, 1.09, 5.4},
+    {80.0, 1.24, 5.9},
+    {90.0, 1.41, 6.5},
+    {100.0, 1.55, 7.0},
+    {110.0, 1.69, 7.5},
+    {120.0, 1.85, 8.1},
+    {130.0, 2.01, 8.7},
+    {140.0, 2.17, 9.2},
+    {150.0, 2.33, 9.7},
+    {160.0, 2.45, 10.3},
+    {170.0, 2.61, 10.8},
+    {180.0, 2.77, 11.4},
+};
+
+//Source: Servo number -_ leg to joint.xlsx; matches Servo Pins.xlsx.
+const ServoConfiguration ROBOT_SERVO_CONFIGURATION = {
+    {
+        { //FL: hip roll, hip pitch, knee pitch.
+            {"S13", {S13_CALIBRATION, sizeof(S13_CALIBRATION) / sizeof(S13_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S14", {S14_CALIBRATION, sizeof(S14_CALIBRATION) / sizeof(S14_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S03", {S03_CALIBRATION, sizeof(S03_CALIBRATION) / sizeof(S03_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+        },
+        { //FR: hip roll, hip pitch, knee pitch.
+            {"S04", {S04_CALIBRATION, sizeof(S04_CALIBRATION) / sizeof(S04_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S05", {S05_CALIBRATION, sizeof(S05_CALIBRATION) / sizeof(S05_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S06", {S06_CALIBRATION, sizeof(S06_CALIBRATION) / sizeof(S06_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+        },
+        { //RL: hip roll, hip pitch, knee pitch.
+            {"S07", {S07_CALIBRATION, sizeof(S07_CALIBRATION) / sizeof(S07_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S08", {S08_CALIBRATION, sizeof(S08_CALIBRATION) / sizeof(S08_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S09", {S09_CALIBRATION, sizeof(S09_CALIBRATION) / sizeof(S09_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+        },
+        { //RR: hip roll, hip pitch, knee pitch.
+            {"S10", {S10_CALIBRATION, sizeof(S10_CALIBRATION) / sizeof(S10_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S11", {S11_CALIBRATION, sizeof(S11_CALIBRATION) / sizeof(S11_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+            {"S12", {S12_CALIBRATION, sizeof(S12_CALIBRATION) / sizeof(S12_CALIBRATION[0])}, {JOINT_MAPPING_UNCONFIGURED}},
+        },
+    },
+    50 //Frequency used for every PWM calibration table [Hz].
+};
+
+//Confirmed clearances [physical servo deg]: {HOME, OTHER}, inward from each stop.
+//Rows FL/FR/RL/RR; columns hip roll, hip pitch, knee pitch. No captured bounds yet.
+const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT] = {
+    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FL.
+    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FR.
+    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //RL.
+    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}  //RR.
+};

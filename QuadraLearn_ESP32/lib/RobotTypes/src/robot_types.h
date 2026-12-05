@@ -62,7 +62,7 @@ typedef enum {
 typedef struct {
     double value_rad;            /**< Angle [rad]; use only with suitable quality. */
     MeasurementQuality quality;  /**< Service result, independent of sample age. */
-    uint64_t sampled_at_us;       /**< Acquisition time, not the time it was read by a caller. */
+    uint64_t sampled_at_us;       /**< Time of this value; Feedback uses mean acquisition time, never getter time. */
 } AngleMeasurement;
 
 #endif
