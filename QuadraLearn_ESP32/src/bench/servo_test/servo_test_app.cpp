@@ -27,7 +27,7 @@ static uint64_t last_pc_us, last_move_us, last_status_us;
 static uint64_t last_loop_us, max_loop_gap_us;
 static char last_error[240];
 static int reply_pending, reply_id, reply_accepted, reply_light;
-static char reply_code[48];
+static char reply_code[80];
 static ServoOutputResult reply_detail;
 
 static uint64_t clock_us(void) { return (uint64_t)esp_timer_get_time(); }
@@ -92,6 +92,12 @@ static cJSON *status_body(uint64_t now, int light)
     number(settings,"pc_timeout_us",(double)SERVO_TEST_PC_TIMEOUT_US);
     number(settings,"heartbeat_us",(double)SERVO_TEST_HEARTBEAT_US);
     number(settings,"status_us",(double)SERVO_TEST_STATUS_US);
+    const ServoTemporaryOffsets *offset=&installed.joint[LEG_FL][JOINT_HIP_PITCH].temporary_offsets;
+    cJSON *offsets=cJSON_AddObjectToObject(o,"s14_offsets");
+    cJSON_AddNumberToObject(offsets,"feedback_V",offset->feedback_V);
+    cJSON_AddNumberToObject(offsets,"pwm_us",offset->pwm_us);
+    cJSON_AddBoolToObject(offsets,"editable",output.channel[LEG_FL][JOINT_HIP_PITCH]==CHANNEL_DISABLED
+        && output.progress!=OUTPUT_IN_PROGRESS);
     cJSON *rows=cJSON_AddArrayToObject(o,"joints");
     for (int l=0;l<LEG_COUNT;l++) for (int j=0;j<JOINT_COUNT;j++) {
         cJSON *row=cJSON_CreateObject(); cJSON_AddItemToArray(rows,row);
@@ -208,6 +214,22 @@ static void handle_line(const char *line,uint64_t now)
         if (reply_detail.code==OUTPUT_OK || state==DISABLING) {
             state=DISABLING; code="DISABLING_PWM"; reply_accepted=1;
         } else code=code_name(reply_detail.code);
+    } else if (same(command,"set_s14_offsets")) {
+        ServoOutputReport output; servo_output_get_report(&output);
+        const cJSON *v=cJSON_GetObjectItemCaseSensitive(params,"feedback_V");
+        const cJSON *p=cJSON_GetObjectItemCaseSensitive(params,"pwm_us");
+        if (!current_session(params)) code="READ_STATUS_AGAIN";
+        else if (output.channel[LEG_FL][JOINT_HIP_PITCH]!=CHANNEL_DISABLED
+            || output.progress==OUTPUT_IN_PROGRESS) code="DISABLE_S14_AND_WAIT_BEFORE_OFFSET_CHANGE";
+        else if (!cJSON_IsNumber(v) || !cJSON_IsNumber(p)) code="OFFSETS_MUST_BE_NUMBERS";
+        else {
+            const char *error=servo_configuration_set_s14_offsets(&installed,v->valuedouble,p->valuedouble);
+            code=error ? error : "S14_OFFSETS_APPLIED";
+            if (!error) {
+                servo_feedback_refresh_joint(LEG_FL,JOINT_HIP_PITCH);
+                control_epoch++; reply_accepted=1; //Old commands must reload the changed reference.
+            }
+        }
     } else if (same(command,"enable_hold") || same(command,"move_by")) {
         int l,j;
         if (!current_session(params)) code="READ_STATUS_AGAIN";

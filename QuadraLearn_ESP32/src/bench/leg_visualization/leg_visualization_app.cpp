@@ -131,6 +131,16 @@ static cJSON *status_body(uint64_t now_us, int include_settings)
         cJSON_AddItemToObject(p, "K", vector(points.K));
         cJSON_AddItemToObject(p, "F", vector(points.F));
     } else cJSON_AddNullToObject(status, "points_B_m");
+    const ServoTemporaryOffsets *offset=&installed_servos.joint[LEG_FL][JOINT_HIP_PITCH].temporary_offsets;
+    cJSON *offsets=cJSON_AddObjectToObject(status,"s14_offsets");
+    cJSON_AddNumberToObject(offsets,"feedback_V",offset->feedback_V);
+    cJSON_AddNumberToObject(offsets,"pwm_us",offset->pwm_us);
+    cJSON_AddBoolToObject(offsets,"editable",1); //This bench has no PWM service.
+    FeedbackDiagnosticSnapshot diagnostic; servo_feedback_get_diagnostics(&diagnostic);
+    const FeedbackJointDiagnostic *s14=&diagnostic.joint[LEG_FL][JOINT_HIP_PITCH];
+    if (s14->voltage_quality==MEASUREMENT_VALID)
+        cJSON_AddNumberToObject(offsets,"raw_voltage_V",s14->mean_voltage_V);
+    else cJSON_AddNullToObject(offsets,"raw_voltage_V");
     if (include_settings) add_display_settings(status);
     return status;
 }
@@ -154,11 +164,23 @@ static void handle_request(const char *line, int too_long, uint64_t now_us)
         const char *leg = field(params, "leg");
         code = "INVALID_LEG";
         for (int i = 0; i < LEG_COUNT; i++) if (equal(leg, LEG_NAMES[i])) { selected_leg = (LegId)i; code = "OK"; break; }
+    } else if (equal(command, "set_s14_offsets")) {
+        const cJSON *s=cJSON_GetObjectItemCaseSensitive(params,"session");
+        const cJSON *v=cJSON_GetObjectItemCaseSensitive(params,"feedback_V");
+        const cJSON *p=cJSON_GetObjectItemCaseSensitive(params,"pwm_us");
+        if (!cJSON_IsNumber(s) || s->valuedouble!=session) code="READ_STATUS_AGAIN";
+        else if (!cJSON_IsNumber(v) || !cJSON_IsNumber(p)) code="OFFSETS_MUST_BE_NUMBERS";
+        else {
+            const char *error=servo_configuration_set_s14_offsets(&installed_servos,v->valuedouble,p->valuedouble);
+            code=error ? error : "OK";
+            if (!error) servo_feedback_refresh_joint(LEG_FL,JOINT_HIP_PITCH);
+        }
     } else code = "UNKNOWN_COMMAND";
     cJSON *reply = envelope("reply");
     cJSON_AddNumberToObject(reply, "id", valid_id ? request_id : 0);
     cJSON_AddBoolToObject(reply, "accepted", equal(code, "OK"));
     cJSON_AddStringToObject(reply, "code", code);
+    cJSON_AddStringToObject(reply, "command", command ? command : "");
     cJSON_AddItemToObject(reply, "status", status_body(now_us, 1));
     transmit(reply);
     cJSON_Delete(request);

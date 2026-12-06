@@ -110,6 +110,11 @@ void servo_feedback_update(uint64_t now_us);
 /** Copy cached q/quality/time to *out; no acquisition or side effects. FB03. */
 void servo_feedback_get_snapshot(JointFeedbackSnapshot *out);
 
+/** Reconvert a cached joint after a disabled calibration change; no ADC read or PWM.
+ * Raw voltage and sample timestamps are preserved. Incomplete windows stay invalid.
+ */
+void servo_feedback_refresh_joint(LegId leg, JointId joint);
+
 /** Copy cached diagnostics to *out; no acquisition or side effects. FB04/FB16. */
 void servo_feedback_get_diagnostics(FeedbackDiagnosticSnapshot *out);
 

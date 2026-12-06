@@ -23,11 +23,18 @@ typedef struct {
     double joint_max_rad;
 } ServoJointLimits;
 
+/** Temporary calibration corrections; zero preserves the supplied table. */
+typedef struct {
+    double feedback_V; /**< Subtracted from table voltages, never from raw ADC readings. */
+    double pwm_us;     /**< Added to the calculated pulse, before output validation. */
+} ServoTemporaryOffsets;
+
 typedef struct {
     const char *servo_id;                /**< NULL until the installed ID is verified. */
     ServoCalibration feedback;          /**< Shared a/V/duty table; Feedback ignores duty. NULL means missing. */
-    JointMapping mapping;               /**< Derived once from endpoints + CAD, not hand-entered. */
+    JointMapping mapping;               /**< Derived from endpoints + CAD; rebuilt after an offset change. */
     ServoJointLimits limits;            /**< Separate from mapping availability. */
+    ServoTemporaryOffsets temporary_offsets; /**< Currently adjustable only for S14. */
 } ServoJointConfiguration;
 
 typedef struct {
@@ -49,6 +56,24 @@ typedef struct {
 extern "C" {
 #endif
 extern const ServoConfiguration ROBOT_SERVO_CONFIGURATION;
+extern const double TEMP_OFFSET_FEEDBACK_V;
+extern const double TEMP_OFFSET_PWM_US;
+
+/** Use the original table with its temporary voltage correction; raw V is unchanged. */
+int servo_configuration_angle_from_feedback(const ServoJointConfiguration *servo,
+                                            double voltage_V, double *angle_deg);
+
+/** Add the temporary pulse correction; reject pulses outside the original table range. */
+int servo_configuration_pulse_from_angle(const ServoJointConfiguration *servo,
+    double angle_deg, unsigned int frequency_hz, double *pulse_us);
+
+/** Update only S14 and rebuild its HOME/OTHER mapping and cleared limits.
+ * Returns NULL on success, otherwise a reason code and leaves *out unchanged.
+ * Caller must keep S14 disabled, with no pending output transition, then refresh
+ * its cached Feedback conversion. This function never reads ADC or writes PWM.
+ */
+const char *servo_configuration_set_s14_offsets(ServoConfiguration *out,
+                                               double feedback_V, double pwm_us);
 extern const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT];
 
 /** Build the application's installed configuration once at startup (no hardware).
@@ -56,7 +81,8 @@ extern const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT];
  * ROBOT_JOINT_CLEARANCES. Returns the number of available mappings; NULL returns 0.
  * Missing/mismatched data leave that mapping unavailable; V/a can still be read.
  * Bad clearances leave only command limits unavailable. Keep *out alive and
- * unchanged while Feedback uses it; rerun at next startup after recapturing.
+ * unchanged except for the explicit disabled S14 adjustment above.
+ * Rerun at next startup after editing the captured raw endpoint voltages.
  */
 unsigned int servo_configuration_prepare(ServoConfiguration *out);
 #ifdef __cplusplus

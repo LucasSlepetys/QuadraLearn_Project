@@ -1,6 +1,6 @@
 """Supported-robot PWM bench. Firmware owns limits, conversion and movement timing.
 Single-joint hold or all twelve holds; move only the selected enabled joint.
-No calibration editing, walking, automatic enable or automatic resume.
+Temporary S14 offsets only; no capture editing, walking or automatic enable/resume.
 """
 
 # & "C:\Users\lucas\miniconda3\envs\quadruped\python.exe" "C:\Users\lucas\Desktop\QuadraLearn Project\pc_tools\bench_ui\servo_test_ui.py"
@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 
 from serial_link import SerialLink, list_ports, BAUD_RATE
+from s14_offsets_panel import S14OffsetsPanel, offset_error
 
 LEGS = ("FL", "FR", "RL", "RR")
 JOINTS = ("Hip roll", "Hip pitch", "Knee pitch")
@@ -75,7 +76,7 @@ class ServoTestApp:
         self.error = tk.StringVar(value="No errors.")
         self.selection = tk.StringVar()
         root.title("QuadraLearn - supported-robot PWM bench")
-        root.geometry("1180x730")
+        root.geometry("1180x850")
         outer = ttk.Frame(root, padding=12)
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="Servo PWM bench", font=("Segoe UI", 18, "bold")).pack(anchor="w")
@@ -119,6 +120,8 @@ class ServoTestApp:
         self.disable_button.pack(side="left")
         ttk.Label(outer, textvariable=self.selection, wraplength=1120).pack(anchor="w")
         ttk.Label(outer, textvariable=self.settings_text).pack(anchor="w", pady=(5, 10))
+        self.offset_panel = S14OffsetsPanel(outer, self.apply_offsets, self.error.set)
+        self.offset_panel.pack(fill="x", pady=(0, 8))
         columns = ("joint", "pins", "state", "voltage", "a", "q", "command", "pulse", "limits", "feedback")
         self.table = ttk.Treeview(outer, columns=columns, show="headings", height=12, selectmode="browse")
         labels = ("Joint / servo", "PWM / FB", "Output", "Voltage [V]", "Measured a [deg]", "Measured q [deg]",
@@ -200,6 +203,13 @@ class ServoTestApp:
             self.error.set(str(exc))
         self.refresh_controls()
 
+    def apply_offsets(self, feedback_V, pwm_us):
+        if self.status is None:
+            return
+        params = dict(session=self.status["session"], control_epoch=self.status["control_epoch"],
+                      feedback_V=feedback_V, pwm_us=pwm_us)
+        self.request("set_s14_offsets", params)
+
     def enable(self):
         if self.status is None:
             return
@@ -230,7 +240,7 @@ class ServoTestApp:
     def apply_message(self, message):
         self.history.append(dict(pc_time=time.time(), message=message))
         if message.get("type") == "reply" and not message.get("accepted", False):
-            self.error.set(message.get("status", {}).get("last_error") or message.get("code", "Request rejected"))
+            self.error.set(offset_error(message.get("code", "Request rejected")))
         status = message["status"]
         if status.get("light"):
             return
@@ -243,6 +253,7 @@ class ServoTestApp:
             self.session = status["session"]
             self.step_var.set(str(status["settings"]["step_deg"]))
         self.status = status
+        self.offset_panel.update_status(status.get("s14_offsets"), status["session"])
         if status["state"] != "DISABLED":
             self.mode_var.set(next(name for name, value in MODES.items() if value == status["mode"]))
         s = status["settings"]
@@ -264,7 +275,7 @@ class ServoTestApp:
                 bad.append(f"{LEGS[l]} {JOINTS[j]}")
         self.warning.set("Feedback warning only; PWM unchanged: " + ", ".join(bad) if bad else "")
         if status["last_error"]:
-            self.error.set(status["last_error"])
+            self.error.set(offset_error(status["last_error"]))
         self.refresh_controls()
 
     def refresh_controls(self):
@@ -278,6 +289,10 @@ class ServoTestApp:
         row = next((r for r in self.status["joints"] if r["leg"] == l and r["joint"] == j), None) if ready else None
         def enabled(widget, yes):
             widget.state(["!disabled"] if yes else ["disabled"])
+        if ready:
+            self.offset_panel.set_enabled(self.status.get("s14_offsets", {}).get("editable", False) and not pending)
+        else:
+            self.offset_panel.disconnected()
         enabled(self.read_button, connected and self.link.pending is None and not pending)
         enabled(self.enable_button, ready and state == "DISABLED" and not pending)
         for button in (self.minus_button, self.plus_button):

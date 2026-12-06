@@ -5,6 +5,8 @@
  * Passing this does not establish real wiring, physical direction or servo motion.
  */
 #include "servo_output.h"
+#include "installed_endpoints.h"
+#include "robot_geometry.h"
 #include "hardware_settings.h"
 #include "internal/feedback_adc.h"
 #include "servo_test/servo_test_app.h"
@@ -324,9 +326,126 @@ static void bench_tests(const char *fixture_path)
     advance(SERVO_TEST_PC_TIMEOUT_US+1);servo_test_app_update();CHECK(!attached[4] && output().progress==OUTPUT_CANCELLED);
     if(fixture_path && *fixture_path) {std::ofstream f(fixture_path);for(const std::string &line:fixtures) f<<line<<"\n";}
 }
+
+static void offset_tests(void)
+{
+    configure();
+    ServoConfiguration original=installed;
+    const ServoJointConfiguration *s14=&installed.joint[0][1];
+    ServoCalibrationPoint shifted[19];
+    CHECK(s14->feedback.point_count==19);
+    memcpy(shifted,s14->feedback.points,sizeof(shifted));
+    for(unsigned i=0;i<19;i++) shifted[i].feedback_V-=0.05;
+    ServoCalibration shifted_table={shifted,19};
+
+    //Invalid adjustments are atomic: the last accepted mapping/limits remain intact.
+    CHECK(servo_configuration_set_s14_offsets(&installed,NAN,0));
+    CHECK(servo_configuration_set_s14_offsets(&installed,0,INFINITY));
+    CHECK(servo_configuration_set_s14_offsets(&installed,0.2,0));
+    CHECK(servo_configuration_set_s14_offsets(&installed,-2,0));
+    CHECK(servo_configuration_set_s14_offsets(&installed,0,5000));
+    CHECK(memcmp(&installed,&original,sizeof(installed))==0);
+    CHECK(!servo_configuration_set_s14_offsets(&installed,0.05,20));
+    for(int n=0;n<12;n++) if(n!=1)
+        CHECK(memcmp(&installed.joint[n/3][n%3],&original.joint[n/3][n%3],sizeof(*s14))==0);
+
+    //The correction agrees with actually subtracting dV from every original row.
+    for(int n=0;n<=100;n++) {
+        double v=0.5+2.3*n/100.0, expected,a;
+        CHECK(servo_angle_from_feedback(&shifted_table,v,&expected));
+        CHECK(servo_configuration_angle_from_feedback(s14,v,&a));
+        CHECK(fabs(a-expected)<1e-10);
+        double pulse,base;
+        CHECK(servo_pulse_from_angle(&s14->feedback,a,50,&base));
+        CHECK(servo_configuration_pulse_from_angle(s14,a,50,&pulse));
+        CHECK(fabs(pulse-base-20)<1e-9);
+    }
+    double home_a,q;
+    CHECK(servo_configuration_angle_from_feedback(s14,ROBOT_INSTALLED_ENDPOINTS[0][1].home.voltage_V,&home_a));
+    CHECK(joint_angle_from_servo(&s14->mapping,home_a,&q)==JOINT_MAPPING_OK);
+    CHECK(fabs(q-ROBOT_GEOMETRY.joint[0][1].model_home_rad)<1e-12);
+    CHECK(fabs(s14->limits.servo_max_deg-(home_a-5))<1e-10);
+    CHECK(s14->mapping.servo_home_deg!=original.joint[0][1].mapping.servo_home_deg);
+
+    //Cached feedback changes immediately, without inventing a new ADC timestamp.
+    CHECK(!servo_configuration_set_s14_offsets(&installed,0,0));
+    voltage[1]=1.715;
+    servo_feedback_initialize(&ROBOT_FEEDBACK_SETTINGS,&installed);
+    for(int n=0;n<150;n++) {advance(1000);servo_feedback_update(ai_now_us);}
+    FeedbackDiagnosticSnapshot before,after;
+    JointFeedbackSnapshot qb,qa;
+    servo_feedback_get_diagnostics(&before);servo_feedback_get_snapshot(&qb);
+    CHECK(qb.joint[0][1].quality==MEASUREMENT_VALID);
+    CHECK(!servo_configuration_set_s14_offsets(&installed,0.05,20));
+    servo_feedback_refresh_joint(LEG_FL,JOINT_HIP_PITCH);
+    servo_feedback_get_diagnostics(&after);servo_feedback_get_snapshot(&qa);
+    CHECK(after.joint[0][1].mean_voltage_V==before.joint[0][1].mean_voltage_V);
+    CHECK(qa.joint[0][1].sampled_at_us==qb.joint[0][1].sampled_at_us);
+    CHECK(qa.joint[0][1].value_rad!=qb.joint[0][1].value_rad);
+    CHECK(!servo_configuration_set_s14_offsets(&installed,0,0));
+    servo_feedback_refresh_joint(LEG_FL,JOINT_HIP_PITCH);
+    servo_feedback_get_snapshot(&qa);
+    CHECK(fabs(qa.joint[0][1].value_rad-qb.joint[0][1].value_rad)<1e-12);
+    CHECK(memcmp(&installed,&original,sizeof(installed))==0);
+
+    //A table offset cancels in HOME-relative angles when the voltage curve is linear.
+    ServoCalibrationPoint linear[]={{0,0.3,2},{180,3.3,12}};
+    ServoCalibration line={linear,2};
+    double a,h,shift_a,shift_h;
+    CHECK(servo_angle_from_feedback(&line,1.3,&a));
+    CHECK(servo_angle_from_feedback(&line,2.3,&h));
+    CHECK(servo_angle_from_feedback(&line,1.4,&shift_a));
+    CHECK(servo_angle_from_feedback(&line,2.4,&shift_h));
+    CHECK(fabs((a-h)-(shift_a-shift_h))<1e-10);
+
+    //Exercise the real JSON handler and PWM service, with fake hardware only.
+    configure();voltage[1]=1.715;Serial.capacity=16000;
+    servo_test_app_initialize();run_bench(150000);
+    int old_writes=writes;
+    cJSON *r=request("set_s14_offsets",params(0,1,",\"feedback_V\":0.05,\"pwm_us\":20"));
+    CHECK(accepted(r) && writes==old_writes);
+    CHECK(cJSON_GetObjectItem(status(r),"control_epoch")->valueint==1);
+    cJSON_Delete(r);
+    //A stale enable request cannot use a pre-adjustment reference.
+    r=request("enable_hold",params(0,1,",\"mode\":\"single_joint\""));
+    CHECK(!accepted(r) && writes==old_writes);cJSON_Delete(r);
+    std::string enable_params=params(0,1,",\"mode\":\"single_joint\"",1);
+    Serial.input="{\"version\":1,\"type\":\"request\",\"module\":\"servo_test\",\"id\":9999,\"command\":\"enable_hold\",\"params\":"+enable_params+"}\n";
+    run_bench(4000);CHECK(output().progress==OUTPUT_IN_PROGRESS);
+    old_writes=writes;
+    r=request("set_s14_offsets",params(0,1,",\"feedback_V\":0,\"pwm_us\":0",1));
+    CHECK(!accepted(r) && writes==old_writes);cJSON_Delete(r);
+    CHECK(attached[1] && output().commanded[0][1].pulse_us==1390);
+    int old_low=low_calls;
+    r=request("set_s14_offsets",params(0,1,",\"feedback_V\":0,\"pwm_us\":0",1));
+    CHECK(!accepted(r) && attached[1] && low_calls==old_low && writes==old_writes);cJSON_Delete(r);
+    r=request("disable_pwm");CHECK(accepted(r));cJSON_Delete(r);
+    //Repeating Enable with unchanged voltage must not accumulate the PWM correction.
+    for(int n=0;n<3;n++) {
+        r=request("enable_hold",params(0,1,",\"mode\":\"single_joint\"",1));CHECK(accepted(r));cJSON_Delete(r);
+        CHECK(output().commanded[0][1].pulse_us==1390);
+        r=request("disable_pwm");CHECK(accepted(r));cJSON_Delete(r);
+    }
+    r=request("set_s14_offsets",params(0,1,",\"feedback_V\":0,\"pwm_us\":-20",1));
+    CHECK(accepted(r));cJSON_Delete(r);
+    r=request("enable_hold",params(0,1,",\"mode\":\"single_joint\"",2));CHECK(accepted(r));cJSON_Delete(r);
+    CHECK(output().commanded[0][1].pulse_us==1320);
+    r=request("disable_pwm");CHECK(accepted(r));cJSON_Delete(r);
+    r=request("enable_hold",params(1,1,",\"mode\":\"single_joint\"",2));CHECK(accepted(r));cJSON_Delete(r);
+    //S14 can change while an unrelated joint holds; that joint's pulse is untouched.
+    old_writes=writes;unsigned int other_pulse=output().commanded[1][1].pulse_us;
+    r=request("set_s14_offsets",params(0,1,",\"feedback_V\":0,\"pwm_us\":0",2));
+    CHECK(accepted(r) && writes==old_writes && attached[4]);cJSON_Delete(r);
+    CHECK(output().commanded[1][1].pulse_us==other_pulse);
+    r=request("disable_pwm");CHECK(accepted(r));cJSON_Delete(r);
+    ServoConfiguration restarted;servo_configuration_prepare(&restarted);
+    CHECK(restarted.joint[0][1].temporary_offsets.feedback_V==TEMP_OFFSET_FEEDBACK_V);
+    CHECK(restarted.joint[0][1].temporary_offsets.pwm_us==TEMP_OFFSET_PWM_US);
+}
 int main(int argc,char **argv)
 {
     if(argc>1 && strcmp(argv[1],"bench")==0) bench_tests(argc>2 ? argv[2] : "");
+    else if(argc>1 && strcmp(argv[1],"offsets")==0) offset_tests();
     else service_tests();
     printf("AI-only %s: %d checks passed. No robot connected.\n",argc>1 ? argv[1] : "output",checks);
     return 0;

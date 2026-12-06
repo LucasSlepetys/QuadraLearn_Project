@@ -136,6 +136,28 @@ int main(int argc, char **argv)
     check(equal(cJSON_GetStringValue(cJSON_GetObjectItem(r,"code")),"UNKNOWN_COMMAND"),"there are no PWM commands in this bench"); cJSON_Delete(r);
     r=request(27,"get_status","{}","calibration");
     check(equal(cJSON_GetStringValue(cJSON_GetObjectItem(r,"code")),"VISUALIZATION_MODULE_ONLY"),"calibration requests are not interpreted by this app"); cJSON_Delete(r);
+
+    //Runtime offsets use the same path as future output; capture data stay raw.
+    failed[0][0]=0; pump(1200);
+    r=request(30,"select_leg","{\"leg\":\"FL\"}");
+    double old_q=cJSON_GetArrayItem(cJSON_GetObjectItem(status(r),"q_rad"),1)->valuedouble;
+    double session=cJSON_GetObjectItem(r,"session")->valuedouble;cJSON_Delete(r);
+    char change[200];snprintf(change,sizeof(change),"{\"session\":%.0f,\"feedback_V\":0.05,\"pwm_us\":20}",session);
+    r=request(31,"set_s14_offsets",change);
+    check(cJSON_IsTrue(cJSON_GetObjectItem(r,"accepted")) && live(r),"offset update returns a current reconstructed leg");
+    cJSON *offsets=cJSON_GetObjectItem(status(r),"s14_offsets");
+    check(fabs(cJSON_GetObjectItem(offsets,"feedback_V")->valuedouble-0.05)<1e-12,"active voltage offset is reported");
+    check(fabs(cJSON_GetObjectItem(offsets,"raw_voltage_V")->valuedouble-voltages[0][1])<1e-12,"raw voltage is not changed by offset");
+    check(fabs(cJSON_GetArrayItem(cJSON_GetObjectItem(status(r),"q_rad"),1)->valuedouble-old_q)>1e-5,"shared conversion reaches FK immediately");cJSON_Delete(r);
+    snprintf(change,sizeof(change),"{\"session\":%.0f,\"feedback_V\":0.2,\"pwm_us\":20}",session);
+    r=request(32,"set_s14_offsets",change);
+    check(!cJSON_IsTrue(cJSON_GetObjectItem(r,"accepted")),"invalid offset is rejected");
+    offsets=cJSON_GetObjectItem(status(r),"s14_offsets");
+    check(fabs(cJSON_GetObjectItem(offsets,"feedback_V")->valuedouble-0.05)<1e-12,"rejected update preserves accepted offset");cJSON_Delete(r);
+    snprintf(change,sizeof(change),"{\"session\":%.0f,\"feedback_V\":0,\"pwm_us\":0}",session);
+    r=request(33,"set_s14_offsets",change);
+    check(cJSON_IsTrue(cJSON_GetObjectItem(r,"accepted")),"offsets reset explicitly");
+    check(fabs(cJSON_GetArrayItem(cJSON_GetObjectItem(status(r),"q_rad"),1)->valuedouble-old_q)<1e-8,"reset restores original FK angles");cJSON_Delete(r);
     Serial.capacity=0;
     int before=reads; pump(2000);
     check(reads > before + 100,"UART backpressure does not stop Feedback acquisition");

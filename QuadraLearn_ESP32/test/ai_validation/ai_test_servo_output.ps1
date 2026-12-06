@@ -30,5 +30,7 @@ try {
     if($LASTEXITCODE -ne 0) { throw 'AI output test failed; see named assertion above.' }
     & $binary 'bench' $FixturePath
     if($LASTEXITCODE -ne 0) { throw 'AI bench test failed; see named assertion above.' }
+    & $binary 'offsets'
+    if($LASTEXITCODE -ne 0) { throw 'AI S14 offsets test failed; see named assertion above.' }
 } finally { $env:PATH=$savedPath }
 Write-Host "AI-only temporary build: $out"

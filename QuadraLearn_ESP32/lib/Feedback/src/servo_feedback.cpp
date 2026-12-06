@@ -16,6 +16,7 @@ typedef struct {
     int adc_ready;
     int attempted;
     uint64_t last_attempt_us;
+    uint64_t centre_time_us;
     unsigned int count;
     unsigned int next;
     double voltage_V[FEEDBACK_WINDOW_CAPACITY];
@@ -180,7 +181,7 @@ static void convert_window(int leg, int joint, uint64_t centre_time_us)
         return;
     }
     double a;
-    if (!servo_angle_from_feedback(&servo->feedback, d->mean_voltage_V, &a)) {
+    if (!servo_configuration_angle_from_feedback(servo, d->mean_voltage_V, &a)) {
         d->problem = FEEDBACK_PROBLEM_OUTSIDE_CALIBRATION;
         d->servo_angle_quality = q->quality = MEASUREMENT_CONVERSION_ERROR;
         return;
@@ -232,6 +233,7 @@ void servo_feedback_update(uint64_t now_us)
             return;
         }
         uint64_t centre_time_us = update_window(leg, joint, voltage_V, sample_time_us);
+        s->centre_time_us = centre_time_us;
         if (!isfinite(d->mean_voltage_V)) {
             invalidate_read(leg, joint, FEEDBACK_PROBLEM_INVALID_SAMPLE, MEASUREMENT_INVALID_VALUE);
         } else if (s->count < acquisition->average_count) {
@@ -242,6 +244,14 @@ void servo_feedback_update(uint64_t now_us)
         }
         return; //At most one conversion, including on failure.
     }
+}
+
+//Reconvert the existing voltage window after a permitted calibration adjustment.
+void servo_feedback_refresh_joint(LegId leg, JointId joint)
+{
+    if (!acquisition || !servos || leg < 0 || leg >= LEG_COUNT || joint < 0 || joint >= JOINT_COUNT) return;
+    JointSamplingState *s = &sampling[leg][joint];
+    if (s->count >= acquisition->average_count) convert_window(leg, joint, s->centre_time_us);
 }
 
 void servo_feedback_get_snapshot(JointFeedbackSnapshot *out)

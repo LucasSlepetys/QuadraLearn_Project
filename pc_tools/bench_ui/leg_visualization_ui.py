@@ -12,8 +12,10 @@ from tkinter import ttk
 
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.ticker import NullLocator
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from serial_link import SerialLink, list_ports
+from s14_offsets_panel import S14OffsetsPanel, offset_error
 
 LEGS = ("FL", "FR", "RL", "RR")
 JOINTS = ("Hip roll (alpha)", "Hip pitch (theta_1)", "Knee pitch (theta_2)")
@@ -37,6 +39,8 @@ class LegPlot:
         self.axes.set(xlabel="x_B [mm] - forward", ylabel="y_B [mm] - left", zlabel="z_B [mm] - up")
         self.axes.set_box_aspect((1, 1, 1))
         self.axes.view_init(elev=20, azim=-55)
+        self.y_ticks = self.axes.yaxis.get_major_locator()
+        self.forward_label = self.axes.text2D(0.67, 0.96, "Forward (+x) →", transform=self.axes.transAxes, visible=False)
         self.bone, = self.axes.plot([], [], [], "o-", linewidth=3, markersize=6)
         self.ball = [self.axes.plot([], [], [], linewidth=1.3)[0] for _ in range(3)]
         self.labels = []
@@ -47,6 +51,15 @@ class LegPlot:
         NavigationToolbar2Tk(self.canvas, parent)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.clear("FL")
+
+    def set_view(self, side):
+        self.axes.set_proj_type("ortho" if side else "persp")
+        self.axes.view_init(elev=0 if side else 20, azim=-90 if side else -55)
+        self.axes.yaxis.set_major_locator(NullLocator() if side else self.y_ticks)
+        self.axes.set_ylabel("" if side else "y_B [mm] - left")
+        self.axes.yaxis.line.set_visible(not side)
+        self.forward_label.set_visible(side)
+        self.canvas.draw_idle()
 
     def clear(self, leg):
         self.leg = leg
@@ -115,13 +128,14 @@ class LegVisualizationApp:
         self.last_message_at = None
         self.stream_timeout_s = None
         self.leg = tk.StringVar(value="FL")
+        self.view = tk.StringVar(value="3D")
         self.port = tk.StringVar()
         self.status = tk.StringVar(value="Disconnected. Upload env:leg_visualization before connecting.")
         self.error = tk.StringVar(value="")
         self.timing = tk.StringVar(value="")
         self.angles = [tk.StringVar(value="--") for _ in JOINTS]
         root.title("QuadraLearn - measured single-leg visualization (NO PWM)")
-        root.geometry("1080x860")
+        root.geometry("1080x920")
         root.minsize(940, 720)
         frame = ttk.Frame(root, padding=12)
         frame.pack(fill="both", expand=True)
@@ -138,6 +152,10 @@ class LegVisualizationApp:
         selector = ttk.Combobox(controls, textvariable=self.leg, values=LEGS, width=6, state="readonly")
         selector.pack(side="left", padx=5)
         selector.bind("<<ComboboxSelected>>", self.select_leg)
+        ttk.Label(controls, text="    View:").pack(side="left")
+        view = ttk.Combobox(controls, textvariable=self.view, values=("3D", "Side (x-z)"), width=12, state="readonly")
+        view.pack(side="left", padx=5)
+        view.bind("<<ComboboxSelected>>", lambda event: self.plot.set_view(self.view.get() != "3D"))
         self.status_label = ttk.Label(frame, textvariable=self.status, wraplength=1000)
         self.status_label.pack(anchor="w", pady=(10, 4))
         angles = ttk.Frame(frame)
@@ -152,6 +170,8 @@ class LegVisualizationApp:
         error_row.pack(fill="x", pady=5)
         ttk.Label(error_row, textvariable=self.error, foreground="#b02020", wraplength=850).pack(side="left", fill="x", expand=True)
         ttk.Button(error_row, text="Clear error", command=lambda: self.error.set("")).pack(side="right")
+        self.offset_panel = S14OffsetsPanel(frame, self.apply_offsets, self.error.set, allow_pwm=False)
+        self.offset_panel.pack(fill="x", pady=(0, 5))
         plot_frame = ttk.Frame(frame)
         plot_frame.pack(fill="both", expand=True)
         self.plot = LegPlot(plot_frame)
@@ -172,6 +192,7 @@ class LegVisualizationApp:
 
     def disconnect(self, reason="Disconnected - NOT LIVE."):
         self.link.close()
+        self.offset_panel.disconnected()
         self.connect_button.configure(text="Connect")
         self.confirmed_leg = self.request_at = self.session = self.last_message_at = None
         self.not_live(reason)
@@ -204,6 +225,13 @@ class LegVisualizationApp:
             self.request_at = time.monotonic()
         self.not_live(f"{self.leg.get()}: waiting for the selected leg...")
 
+    def apply_offsets(self, feedback_V, pwm_us):
+        try:
+            self.link.request("set_s14_offsets", dict(session=self.session, feedback_V=feedback_V, pwm_us=pwm_us))
+            self.offset_panel.set_enabled(False)
+        except Exception as exc:
+            self.error.set(str(exc))
+
     def handle_message(self, message):
         if self.session is not None and message.get("session") != self.session:
             self.error.set("ESP32 restarted. Reconnect to load the current geometry and readings.")
@@ -211,11 +239,13 @@ class LegVisualizationApp:
             return
         if message["type"] == "reply":
             if not message.get("accepted"):
-                self.error.set("Request rejected: " + str(message.get("code")))
-                self.disconnect("NOT LIVE - request rejected; reconnect after checking the firmware.")
-                return
+                self.error.set("Request rejected: " + offset_error(str(message.get("code"))))
+                if message.get("command") != "set_s14_offsets":
+                    self.disconnect("NOT LIVE - request rejected; reconnect after checking the firmware.")
+                    return
             self.session = message.get("session")
         s = message["status"]
+        self.offset_panel.update_status(s.get("s14_offsets"), message.get("session"))
         if s.get("leg") != self.leg.get():
             return  # A previous selection may still have one reply in flight.
         if message["type"] == "reply":
@@ -268,6 +298,8 @@ class LegVisualizationApp:
         except Exception as exc:
             self.error.set(str(exc) + " Use env:leg_visualization and reconnect.")
             self.disconnect()
+        self.offset_panel.set_enabled(self.link.connected and self.session is not None
+                                      and self.link.pending is None and self.request_at is None)
         self.timer = self.root.after(POLL_MS, self.poll)
 
     def close(self):

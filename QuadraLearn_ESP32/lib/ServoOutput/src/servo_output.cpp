@@ -49,7 +49,7 @@ static ServoOutputResult convert(int l, int j, double q, ServoAppliedTarget *out
     //Tiny arithmetic tolerance only; do not extend the configured physical interval.
     if (a<c->limits.servo_min_deg-1e-9 || a>c->limits.servo_max_deg+1e-9)
         return result(OUTPUT_BAD_CONFIGURATION,l,j);
-    if (!servo_pulse_from_angle(&c->feedback,a,config->pwm_calibration_frequency_hz,&pulse))
+    if (!servo_configuration_pulse_from_angle(c,a,config->pwm_calibration_frequency_hz,&pulse))
         return result(OUTPUT_OUTSIDE_TABLE,l,j);
     unsigned int rounded=(unsigned int)lround(pulse);
     if (!rounded || rounded>=20000) return result(OUTPUT_OUTSIDE_TABLE,l,j);
