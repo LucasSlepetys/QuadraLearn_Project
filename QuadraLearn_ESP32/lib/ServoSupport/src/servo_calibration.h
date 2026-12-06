@@ -25,6 +25,14 @@ int servo_calibration_is_valid(const ServoCalibration *calibration);
 int servo_angle_from_feedback(const ServoCalibration *calibration,
                              double feedback_V, double *servo_angle_deg);
 
+/** Check the angle/duty curve independently of feedback voltages. */
+int servo_pwm_calibration_is_valid(const ServoCalibration *calibration);
+
+/** Interpolate a -> duty -> pulse [us] at the measured table frequency.
+ * No extrapolation. Return 0 without changing *pulse_us on failure. */
+int servo_pulse_from_angle(const ServoCalibration *calibration, double servo_angle_deg,
+                           unsigned int frequency_hz, double *pulse_us);
+
 #ifdef __cplusplus
 }
 #endif

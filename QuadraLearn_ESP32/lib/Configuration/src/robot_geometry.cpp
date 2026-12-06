@@ -96,11 +96,11 @@ const RobotGeometry ROBOT_GEOMETRY = {
         {0.005708000000, 0.000054000000, -0.033691000000}, //com_B_m, at the inspected standing pose.
         NAN //measured_mass_kg: fill after weighing the complete robot.
     },
-    { //IMU CAD package centre; physical sensor axes still require confirmation.
+    { //IMU mounting from observed tilt directions; verify in the orientation bench.
         1, //position_verified: package centre used as an approximate sensing origin.
         {0.007500000000, -0.001698243556, 0.119340000000}, //position_B_m.
-        0, //axes_verified.
-        {{NAN, NAN, NAN}, {NAN, NAN, NAN}, {NAN, NAN, NAN}} //R_BI.
+        1, //axes_verified: sensor +x left, +y backward, +z up.
+        {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}} //R_BI: sensor vectors -> robot vectors.
     },
     { //Pi camera: centre of the front lens opening; not calibrated optical centre.
         1, //position_verified in CAD.
