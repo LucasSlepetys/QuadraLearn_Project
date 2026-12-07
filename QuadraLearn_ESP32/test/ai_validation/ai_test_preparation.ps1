@@ -1,0 +1,49 @@
+# AI VALIDATION ONLY: optional/removable simulated preparation and protocol checks.
+# No upload, serial connection or physical PWM. Uses installed calibration/geometry.
+param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='')
+$ErrorActionPreference='Stop'
+$firmwareRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$libRoot=Join-Path $firmwareRoot 'lib'
+$jsonRoot=Join-Path $env:USERPROFILE '.platformio\packages\framework-espidf\components\json\cJSON'
+$includes=@('-I',(Join-Path $PSScriptRoot 'bench_mocks'),'-I',$jsonRoot)
+Get-ChildItem -LiteralPath $libRoot -Directory | ForEach-Object {
+    $src=Join-Path $_.FullName 'src'
+    if(Test-Path -LiteralPath $src) { $includes+=@('-I',$src) }
+}
+$sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
+foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
+    'Communication\src\communication.cpp','Communication\src\request_router.cpp',
+    'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
+    'Kinematics\src\inverse_kinematics.cpp','Kinematics\src\forward_kinematics.cpp',
+    'ServoSupport\src\servo_calibration.cpp','ServoSupport\src\joint_mapping.cpp',
+    'Configuration\src\servo_configuration.cpp','Configuration\src\robot_geometry.cpp',
+    'Configuration\src\installed_endpoints.cpp','Configuration\src\locomotion_settings.cpp',
+    'Configuration\src\communication_settings.cpp')) { $sources+=Join-Path $libRoot $name }
+$sources+=Join-Path $jsonRoot 'cJSON.c'
+$out=Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Preparation-'+[guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $out | Out-Null
+$binary=Join-Path $out 'preparation.exe'
+$savedPath=$env:PATH
+try {
+    $env:PATH=(Split-Path -Parent $CppCompiler)+';'+$savedPath
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources '-o' $binary
+    if($LASTEXITCODE -ne 0) { throw 'AI preparation build failed; see compiler output above.' }
+    foreach($case in @('math','lifecycle','faults','protocol','invalid_config')) {
+        & $binary $case $FixturePath
+        if($LASTEXITCODE -ne 0) { throw "AI preparation test failed: $case" }
+    }
+    #Exercise the actual application and PWM service, using existing fake hardware.
+    $appIncludes=$includes+@('-I',(Join-Path $PSScriptRoot 'pwm_mocks'),'-I',(Join-Path $firmwareRoot 'src\bench'))
+    $appSources=@((Join-Path $PSScriptRoot 'ai_robot_application_test.cpp'))+$sources[1..($sources.Length-1)]
+    foreach($name in @('ServoOutput\src\servo_output.cpp','ServoOutput\src\internal\servo_pwm.cpp',
+        'Feedback\src\servo_feedback.cpp','Configuration\src\hardware_settings.cpp')) {
+        $appSources+=Join-Path $libRoot $name
+    }
+    $appSources+=Join-Path $firmwareRoot 'src\bench\servo_test\servo_test_app.cpp'
+    $appBinary=Join-Path $out 'robot_application.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @appIncludes @appSources '-o' $appBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI application build failed; see compiler output above.' }
+    & $appBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI normal application checks failed.' }
+} finally { $env:PATH=$savedPath }
+Write-Host "AI-only temporary build: $out"

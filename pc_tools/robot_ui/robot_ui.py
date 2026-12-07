@@ -1,0 +1,326 @@
+"""Normal robot controls: supported preparation, floor confirmation and explicit disable.
+Uses the production JSON contract that the Raspberry Pi will use later.
+Walking, grounded posture changes and IMU correction are not implemented yet.
+"""
+
+# & "C:\Users\lucas\miniconda3\envs\quadruped\python.exe" "C:\Users\lucas\Desktop\QuadraLearn Project\pc_tools\robot_ui\robot_ui.py"
+
+import json
+import math
+import time
+import tkinter as tk
+from tkinter import ttk, filedialog
+
+from robot_link import RobotLink, list_ports
+
+
+def posture_from_entries(height_mm, roll_deg, pitch_deg):
+    values = tuple(float(v) for v in (height_mm, roll_deg, pitch_deg))
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("Enter finite height, roll and pitch values.")
+    return dict(height_m=values[0]/1000, roll_rad=math.radians(values[1]),
+                pitch_rad=math.radians(values[2]))
+
+
+def describe_result(message):
+    text = message.get("code", "Unknown result")
+    details = message.get("details", {})
+    legs, joints = ("FL", "FR", "RL", "RR"), ("hip roll", "hip pitch", "knee pitch")
+    leg, joint = details.get("leg", -1), details.get("joint", -1)
+    if isinstance(leg, int) and 0 <= leg < 4:
+        text += " | " + legs[leg]
+    if isinstance(joint, int) and 0 <= joint < 3:
+        text += " " + joints[joint]
+    if details.get("has_angle_details"):
+        try:
+            q, low, high = (math.degrees(details[key]) for key in ("angle_rad", "minimum_rad", "maximum_rad"))
+            text += f" | q={q:.2f}°, allowed {low:.2f}° to {high:.2f}°"
+        except (TypeError, KeyError):
+            pass
+    return text
+
+
+class RobotApp:
+    def __init__(self, root):
+        self.root, self.link = root, RobotLink()
+        self.info = None
+        self.status = None
+        self.boot_id = None
+        self.posture_loaded = False
+        self.heartbeat_confirmed = False
+        self.last_heartbeat_sent = 0.0
+        self.last_status_received = 0.0
+        self.fault_seen = None
+        self.queued_action = None
+        self.history = []
+        self.port = tk.StringVar()
+        self.baud = tk.StringVar(value="115200")  # Opening the port precedes get_info.
+        self.height = tk.StringVar()
+        self.roll = tk.StringVar()
+        self.pitch = tk.StringVar()
+        self.supported = tk.BooleanVar(value=False)
+        self.connection_text = tk.StringVar(value="Disconnected")
+        self.state_text = tk.StringVar(value="Upload env:robot; outputs start disabled.")
+        self.progress_text = tk.StringVar(value="No preparation requested.")
+        self.posture_text = tk.StringVar(value="Defaults will be read from the ESP32.")
+        self.link_text = tk.StringVar(value="Heartbeat timing will be read from the ESP32.")
+        self.warning = tk.StringVar()
+        self.error = tk.StringVar(value="No errors.")
+        self.result = tk.StringVar()
+        root.title("QuadraLearn - normal robot preparation")
+        root.geometry("1000x720")
+        outer = ttk.Frame(root, padding=14)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Robot preparation", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(outer, text="Support the body with all feet clear → Prepare → place on the floor → On the floor.",
+                  wraplength=950).pack(anchor="w", pady=6)
+        connection = ttk.Frame(outer)
+        connection.pack(fill="x", pady=8)
+        self.ports = ttk.Combobox(connection, textvariable=self.port, state="readonly", width=12)
+        self.ports.pack(side="left")
+        ttk.Button(connection, text="Refresh ports", command=self.refresh_ports).pack(side="left", padx=5)
+        ttk.Label(connection, text="Baud").pack(side="left", padx=(8, 3))
+        ttk.Entry(connection, textvariable=self.baud, width=9).pack(side="left")
+        self.connect_button = ttk.Button(connection, text="Connect", command=self.toggle_connection)
+        self.connect_button.pack(side="left", padx=8)
+        ttk.Label(connection, textvariable=self.connection_text).pack(side="left")
+        ttk.Label(outer, textvariable=self.link_text).pack(anchor="w")
+        posture = ttk.LabelFrame(outer, text="Initial standing posture — apply before Prepare", padding=10)
+        posture.pack(fill="x", pady=12)
+        for label, variable in (("Body-origin height [mm]", self.height), ("Roll [°]", self.roll), ("Pitch [°]", self.pitch)):
+            ttk.Label(posture, text=label).pack(side="left", padx=(0, 5))
+            ttk.Entry(posture, textvariable=variable, width=9).pack(side="left", padx=(0, 12))
+        self.apply_button = ttk.Button(posture, text="Apply posture", command=self.apply_posture)
+        self.apply_button.pack(side="left")
+        ttk.Label(outer, textvariable=self.posture_text, wraplength=950).pack(anchor="w")
+        ttk.Checkbutton(outer, text="I support the body and all feet are clear.",
+                        variable=self.supported, command=self.refresh_controls).pack(anchor="w", pady=10)
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=6)
+        self.prepare_button = ttk.Button(actions, text="Prepare", command=self.prepare)
+        self.prepare_button.pack(side="left")
+        self.floor_button = ttk.Button(actions, text="On the floor", command=lambda: self.queue("confirm_on_floor"))
+        self.floor_button.pack(side="left", padx=8)
+        self.read_button = ttk.Button(actions, text="Read status", command=lambda: self.queue("get_status"))
+        self.read_button.pack(side="left")
+        self.disable_button = ttk.Button(actions, text="DISABLE PWM", command=self.disable)
+        self.disable_button.pack(side="left", padx=20)
+        ttk.Label(outer, textvariable=self.state_text, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(12, 4))
+        ttk.Label(outer, textvariable=self.progress_text, wraplength=950).pack(anchor="w")
+        ttk.Label(outer, textvariable=self.result, wraplength=950).pack(anchor="w", pady=6)
+        self.operations = ttk.Treeview(outer, columns=("operation", "id", "result", "stage"), show="headings", height=4)
+        for key, label, width in (("operation", "Operation", 200), ("id", "Request ID", 95),
+                                  ("result", "Result", 190), ("stage", "Stage", 320)):
+            self.operations.heading(key, text=label)
+            self.operations.column(key, width=width, anchor="w")
+        for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
+            self.operations.insert("", "end", iid=command, values=(command, "--", "OP_NONE", "--"))
+        self.operations.pack(fill="x", pady=8)
+        ttk.Label(outer, textvariable=self.warning, foreground="#9b5700", wraplength=950).pack(anchor="w")
+        ttk.Label(outer, text="This version holds after floor confirmation. Walking and IMU correction come later.",
+                  wraplength=950).pack(anchor="w", pady=8)
+        errors = ttk.LabelFrame(outer, text="Last error — retained until cleared", padding=8)
+        errors.pack(fill="x")
+        ttk.Label(errors, textvariable=self.error, foreground="#b00020", wraplength=820).pack(side="left", fill="x", expand=True)
+        ttk.Button(errors, text="Clear display", command=lambda: self.error.set("No errors.")).pack(side="right")
+        ttk.Button(outer, text="Export observation...", command=self.export).pack(anchor="w", pady=10)
+        self.refresh_ports()
+        self.refresh_controls()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(20, self.tick)
+
+    def refresh_ports(self):
+        try:
+            ports = list_ports()
+            self.ports["values"] = ports
+            if ports and self.port.get() not in ports:
+                self.port.set(ports[0])
+        except Exception as exc:
+            self.error.set(str(exc))
+
+    def record(self, direction, message):
+        self.history.append(dict(pc_time_s=time.time(), direction=direction, message=message))
+        self.history = self.history[-2000:]
+
+    def send(self, module, command, params=None, urgent=False):
+        message = self.link.request(module, command, params, urgent)
+        self.record("sent", message)
+        if module == "system" and command == "heartbeat":
+            self.last_heartbeat_sent = time.monotonic()
+
+    def toggle_connection(self):
+        if self.link.connected:
+            self.disconnect()
+            return
+        try:
+            self.link.connect(self.port.get(), int(self.baud.get()))
+            self.info = self.status = self.boot_id = None
+            self.posture_loaded = self.heartbeat_confirmed = False
+            self.queued_action = None
+            self.supported.set(False)
+            self.send("system", "get_info")
+        except Exception as exc:
+            self.disconnect()
+            self.error.set(str(exc))
+        self.refresh_controls()
+
+    def disconnect(self):
+        self.link.close()
+        self.queued_action = None
+        self.heartbeat_confirmed = False
+        self.supported.set(False)
+        self.connection_text.set("Disconnected — preparation will not resume automatically.")
+        self.refresh_controls()
+
+    def queue(self, command, params=None):
+        if not self.link.connected or not self.info:
+            self.error.set("Connect and wait for the firmware information.")
+            return
+        if self.queued_action:
+            self.error.set("An operator request is already queued.")
+            return
+        self.queued_action = (command, params)
+        self.refresh_controls()
+
+    def apply_posture(self):
+        try:
+            self.queue("set_posture", posture_from_entries(self.height.get(), self.roll.get(), self.pitch.get()))
+        except (ValueError, OverflowError) as exc:
+            self.error.set(str(exc))
+
+    def prepare(self):
+        if not self.supported.get():
+            self.error.set("Support the body with all feet clear before Prepare.")
+            return
+        try:
+            requested = posture_from_entries(self.height.get(), self.roll.get(), self.pitch.get())
+            stored = self.status["requested_posture"]
+            if any(abs(requested[k]-stored[k]) > 1e-8 for k in requested):
+                raise ValueError("Apply the edited posture and wait for its status before Prepare.")
+            self.queue("prepare")
+        except (ValueError, KeyError, TypeError) as exc:
+            self.error.set(str(exc))
+
+    def disable(self):
+        try:
+            self.queued_action = None
+            self.supported.set(False)
+            self.send("locomotion", "disable_pwm", urgent=True)
+        except Exception as exc:
+            self.error.set(str(exc))
+
+    def receive(self, message):
+        self.record("received", message)
+        if message.get("type") == "reply":
+            command = message.get("request_command", "")
+            if not message.get("accepted"):
+                self.error.set(describe_result(message))
+            elif command == "get_info":
+                info = message.get("info", {})
+                if info.get("application") != "robot_preparation":
+                    raise ValueError("Upload env:robot; this window does not control a bench build.")
+                for key in ("heartbeat_interval_us", "heartbeat_timeout_us", "status_period_us"):
+                    if not isinstance(info.get(key), (int, float)) or info[key] <= 0:
+                        raise ValueError("Firmware did not provide valid communication timing.")
+                self.info = info
+                self.link_text.set(f"Heartbeat {info['heartbeat_interval_us']/1000:g} ms | "
+                                   f"loss timeout {info['heartbeat_timeout_us']/1000:g} ms | "
+                                   f"status {info['status_period_us']/1000:g} ms")
+            elif command == "heartbeat":
+                self.heartbeat_confirmed = True
+            else:
+                self.result.set(f"{command}: {describe_result(message)} — admission reply; see operation progress below.")
+        if message.get("module") == "locomotion" and isinstance(message.get("status"), dict):
+            s = message["status"]
+            if self.boot_id is not None and s.get("boot_id") != self.boot_id:
+                raise RuntimeError("ESP32 restarted. Reconnect and inspect its state; no request was replayed.")
+            self.boot_id = s.get("boot_id")
+            self.status = s
+            self.last_status_received = time.monotonic()
+            posture = s["requested_posture"]
+            if not self.posture_loaded:
+                self.height.set(f"{posture['height_m']*1000:.6g}")
+                self.roll.set(f"{math.degrees(posture['roll_rad']):.6g}")
+                self.pitch.set(f"{math.degrees(posture['pitch_rad']):.6g}")
+                self.posture_loaded = True
+            self.posture_text.set(f"Stored: body height {posture['height_m']*1000:.2f} mm, "
+                                  f"roll {math.degrees(posture['roll_rad']):.2f}°, pitch {math.degrees(posture['pitch_rad']):.2f}°.")
+            self.state_text.set(f"{s['state']} | {s['pwm_state']} | floor confirmed: {s['floor_confirmed']}")
+            for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
+                op = s.get("command", {}).get(command, {}).get("latest", {})
+                self.operations.item(command, values=(command, op.get("request_id", "--"), op.get("result", "OP_NONE"), op.get("stage", "--")))
+            if s["state"] == "STATE_WAITING_FOR_FLOOR":
+                self.progress_text.set("Preparation completed and holding. Check the physical pose, place on the floor, then click On the floor.")
+            elif s["state"] == "STATE_FAULT_HOLD":
+                self.progress_text.set("Interrupted: holding last valid targets. Support the body → Disable PWM → fresh Prepare.")
+            elif s["floor_confirmed"]:
+                self.supported.set(False)
+                self.progress_text.set("Floor placement recorded; keep holding. No walking or IMU correction yet.")
+            else:
+                op = s.get("command", {}).get("prepare", {}).get("latest", {})
+                self.progress_text.set(f"Preparation: {op.get('result', 'OP_NONE')} / {op.get('stage', '--')}")
+            self.warning.set(" | ".join(p["code"] for p in s.get("problem", [])))
+            fault = s.get("last_fault", {})
+            if fault.get("valid"):
+                identity = (self.boot_id, fault.get("occurred_at_us"), fault.get("code"))
+                if identity != self.fault_seen:
+                    self.fault_seen = identity
+                    self.error.set(f"{fault['code']} — see the current state and recovery instruction.")
+
+    def refresh_controls(self):
+        connected = self.link.connected
+        self.connect_button["text"] = "Disconnect" if connected else "Connect"
+        if connected:
+            self.connection_text.set("Connected; heartbeat active" if self.heartbeat_confirmed else "Connecting / reading firmware settings")
+        ready = connected and self.info is not None and self.status is not None and self.heartbeat_confirmed
+        available = ready and self.queued_action is None
+        state = self.status.get("state") if self.status else None
+        off = self.status.get("pwm_state") == "PWM_DISABLED" if self.status else False
+        for button, allowed in ((self.apply_button, available and state == "STATE_DISABLED"),
+                                (self.prepare_button, available and state == "STATE_DISABLED" and off and self.supported.get()),
+                                (self.floor_button, available and state == "STATE_WAITING_FOR_FLOOR"),
+                                (self.read_button, connected and self.info is not None and self.queued_action is None),
+                                (self.disable_button, connected)):
+            button["state"] = "normal" if allowed else "disabled"
+
+    def tick(self):
+        try:
+            for message in self.link.poll():
+                self.receive(message)
+            if self.link.connected and self.info and self.link.pending is None:
+                due = time.monotonic()-self.last_heartbeat_sent >= self.info["heartbeat_interval_us"]/1e6
+                if not self.heartbeat_confirmed:
+                    self.send("system", "heartbeat")
+                elif self.queued_action:
+                    command, params = self.queued_action
+                    self.queued_action = None
+                    self.send("locomotion", command, params)
+                elif due:
+                    self.send("system", "heartbeat")
+        except Exception as exc:
+            self.disconnect()
+            self.error.set(str(exc))
+        self.refresh_controls()
+        self.root.after(20, self.tick)
+
+    def export(self):
+        filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile="robot_preparation_observation.json",
+                                              filetypes=[("JSON", "*.json")])
+        if filename:
+            with open(filename, "w", encoding="utf-8") as file:
+                json.dump(dict(application="robot_preparation", info=self.info, status=self.status,
+                               last_error=self.error.get(), history=self.history), file, indent=2, allow_nan=False)
+
+    def close(self):
+        self.link.close()  # Stops heartbeat; never silently sends Disable PWM.
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    RobotApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

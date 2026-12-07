@@ -1,7 +1,8 @@
 /**
  * @file locomotion.h
- * @brief Public C-style locomotion interface: nine caller operations and two application hooks.
- * DECLARATIONS ONLY: the behaviours below are agreed contracts, not implementations yet.
+ * @brief Public C-style locomotion interface: nine caller operations and application hooks.
+ * Preparation/floor confirmation are implemented. Walking and grounded changes are deferred.
+ * Deferred calls return LOCO_STAGE_UNAVAILABLE; full future contracts remain below.
  * The application serializes all calls; this interface does not promise concurrent callers.
  * Input records are consumed/copied during calls. Configuration remains available for runtime.
  * All required pointers are non-null. Angles are radians; time uses the ESP32 clock.
@@ -16,9 +17,8 @@
 #include "servo_output.h"
 
 /**
- * @brief Shared configuration view; its fields have not been designed yet.
- * The future definition belongs in Configuration/src/locomotion_settings.h.
- * It will reference authoritative settings rather than copy calibration/geometry.
+ * @brief Shared configuration view, defined in Configuration/src/locomotion_settings.h.
+ * References authoritative geometry and installed servo configuration.
  * Diagram: D07, F06.
  */
 typedef struct LocomotionConfig LocomotionConfig;
@@ -53,7 +53,7 @@ LocoCode locomotion_initialize(
  * when due. It does not read ADC/IMU/UART or write PWM registers itself.
  * The application passes the instruction to ServoOutput, then returns its report
  * on a later pass. Command admission uses the previously supplied snapshots (A09).
- * Timing intervals and service budgets remain to design; no fixed dt is implied.
+ * Preparation timing is configured in locomotion_settings.cpp; elapsed time is measured.
  */
 void locomotion_update(
     uint64_t now_us,
@@ -73,6 +73,7 @@ void locomotion_update(
  * and during stopping. A newer valid target supersedes an adjustment smoothly.
  * Completion: command[CMD_SET_POSTURE] reports storage or planned adjustment
  * completion. That completion is not an IMU settling test; correction continues.
+ * @note This stage stores posture only while disabled; grounded changes are deferred.
  */
 RequestResult locomotion_set_posture(
     const RequestContext *request,
@@ -87,6 +88,7 @@ RequestResult locomotion_set_posture(
  * Allowed in the same situations as set_posture. Does not move the robot or
  * enable output. Unsupported selection preserves the previous gait.
  * Completion: command[CMD_SELECT_GAIT] is completed and status.gait is updated.
+ * @note Deferred: crawl returns LOCO_STAGE_UNAVAILABLE; trot remains unsupported.
  */
 RequestResult locomotion_select_gait(
     const RequestContext *request,
@@ -104,6 +106,7 @@ RequestResult locomotion_select_gait(
  * Nonzero received during that landing waits for landing to finish, then resumes.
  * After explicit Stop it only stores: a fresh Start is needed. Crossing zero while
  * smoothing a reversal is not itself a pause. Read requested/applied_motion in status.
+ * @note Deferred: this stage returns LOCO_STAGE_UNAVAILABLE without storing motion.
  */
 RequestResult locomotion_set_motion(
     const RequestContext *request,
@@ -134,6 +137,7 @@ RequestResult locomotion_prepare(
  * Unlock posture/gait settings and begin IMU correction when usable; keep Start off.
  * Missing IMU data does not reject placement: hold, report it and keep Start readiness
  * false until usable. Completion is recorded confirmation, not measured foot contact.
+ * @note This stage records placement and holds; IMU correction/settings unlock come later.
  */
 RequestResult locomotion_confirm_on_floor(
     const RequestContext *request
@@ -149,6 +153,7 @@ RequestResult locomotion_confirm_on_floor(
  * Zero motion may stay standing with Start active. Repeated Start does not reset
  * phase or ramps. Completion means permission is active, not that walking is finished.
  * Read ready_for_start/readiness_reason before a new Start after explicit/fault stop.
+ * @note Deferred: this stage returns LOCO_STAGE_UNAVAILABLE and cannot start walking.
  */
 RequestResult locomotion_start(
     const RequestContext *request
@@ -164,6 +169,7 @@ RequestResult locomotion_start(
  * An existing posture adjustment may finish. Repetition does not restart the stop.
  * Completion: command[CMD_STOP] completes after planned landing/repositioning, with
  * Start off. Failure reports the actual fault/hold response, not false completion.
+ * @note This stage can only report ALREADY_STOPPED after floor confirmation.
  */
 RequestResult locomotion_stop(
     const RequestContext *request
@@ -196,6 +202,12 @@ RequestResult locomotion_disable_pwm(
 void locomotion_get_status(
     LocomotionStatus *out_status
 );
+
+/** Application hook: interrupt unfinished preparation on heartbeat loss.
+ * Hold valid targets, report the fault and never resume automatically or disable PWM.
+ * The application also cancels a still-pending output enable before servicing it.
+ */
+void locomotion_notify_control_loss(uint64_t now_us);
 
 #ifdef __cplusplus
 }

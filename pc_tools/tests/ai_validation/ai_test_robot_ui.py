@@ -1,0 +1,158 @@
+"""AI VALIDATION ONLY: optional transport/UI checks; no COM port is opened."""
+import argparse
+import copy
+import json
+import math
+import pathlib
+import sys
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "robot_ui"))
+import robot_link
+import robot_ui
+
+FIXTURE = None
+
+
+class FakePort:
+    def __init__(self):
+        self.sent = bytearray()
+        self.chunk = 10000
+    def write(self, data):
+        n = min(len(data), self.chunk)
+        self.sent.extend(data[:n])
+        return n
+    def read(self, n):
+        return b""
+    @property
+    def in_waiting(self):
+        return 0
+    def close(self):
+        pass
+
+
+def reply(request, **extra):
+    return dict(version=1, type="reply", id=request["id"], module=request["module"],
+                accepted=True, code="COMM_OK", **extra)
+
+
+class LinkTests(unittest.TestCase):
+    def setUp(self):
+        self.link = robot_link.RobotLink()
+        self.link.port = FakePort()
+
+    def test_fragmented_reply_without_status(self):
+        request = self.link.request("system", "heartbeat")
+        raw = (json.dumps(reply(request)) + "\n").encode()
+        self.assertEqual(self.link.feed(raw[:12]), [])
+        self.assertIsNotNone(self.link.pending)
+        messages = self.link.feed(raw[12:])
+        self.assertIsNone(self.link.pending)
+        self.assertEqual(messages[0]["request_command"], "heartbeat")
+
+    def test_status_does_not_complete_request(self):
+        self.link.request("locomotion", "prepare")
+        raw = b'{"version":1,"type":"status","module":"locomotion","status":{}}\n'
+        self.assertEqual(len(self.link.feed(raw)), 1)
+        self.assertIsNotNone(self.link.pending)
+
+    def test_only_one_normal_request_and_no_nonfinite_values(self):
+        self.link.request("locomotion", "get_status")
+        with self.assertRaises(RuntimeError):
+            self.link.request("locomotion", "prepare")
+        self.link.pending = None
+        with self.assertRaises(ValueError):
+            self.link.request("locomotion", "set_posture", {"height_m": float("nan")})
+
+    def test_disable_discards_unsent_prepare(self):
+        self.link.request("locomotion", "prepare")
+        self.link.request("locomotion", "disable_pwm", urgent=True)
+        self.link.poll()
+        messages = [json.loads(line) for line in self.link.port.sent.splitlines()]
+        self.assertEqual([m["command"] for m in messages], ["disable_pwm"])
+
+    def test_disable_finishes_partially_sent_line(self):
+        self.link.port.chunk = 8
+        self.link.request("locomotion", "prepare")
+        self.link.poll()
+        self.link.request("locomotion", "disable_pwm", urgent=True)
+        for _ in range(100):
+            self.link.poll()
+        messages = [json.loads(line) for line in self.link.port.sent.splitlines()]
+        self.assertEqual([m["command"] for m in messages], ["prepare", "disable_pwm"])
+
+    def test_timeout_closes_without_replay(self):
+        with patch.object(robot_link.time, "monotonic", return_value=0):
+            self.link.request("locomotion", "prepare")
+        with patch.object(robot_link.time, "monotonic", return_value=10):
+            with self.assertRaises(TimeoutError):
+                self.link.poll()
+        self.assertFalse(self.link.connected)
+        self.assertEqual(len(self.link.frames), 0)
+
+    def test_conversion_and_error_details(self):
+        p = robot_ui.posture_from_entries("160.8", "5", "-3")
+        self.assertAlmostEqual(p["height_m"], .1608)
+        self.assertAlmostEqual(p["roll_rad"], math.radians(5))
+        with self.assertRaises(ValueError):
+            robot_ui.posture_from_entries("nan", "0", "0")
+        message = dict(code="LOCO_JOINT_LIMIT", details=dict(leg=0, joint=1,
+                       has_angle_details=True, angle_rad=.2, minimum_rad=-1, maximum_rad=.1))
+        self.assertIn("FL hip pitch", robot_ui.describe_result(message))
+
+
+@unittest.skipIf(FIXTURE is None, "A firmware-produced status fixture is supplied by the runner.")
+class UiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        with patch.object(robot_ui, "list_ports", return_value=[]):
+            self.app = robot_ui.RobotApp(self.root)
+        self.app.link.port = FakePort()
+        self.app.info = dict(heartbeat_interval_us=250000, heartbeat_timeout_us=1500000,
+                             status_period_us=200000)
+        self.app.heartbeat_confirmed = True
+        self.app.receive(copy.deepcopy(FIXTURE))
+        self.root.update_idletasks()
+
+    def tearDown(self):
+        for timer in self.root.tk.call("after", "info"):
+            self.root.after_cancel(timer)
+        self.root.destroy()
+
+    def test_actual_wire_snapshot_and_stable_entries(self):
+        self.assertEqual(self.app.height.get(), "160.8")
+        self.app.height.set("155")
+        self.app.receive(copy.deepcopy(FIXTURE))
+        self.assertEqual(self.app.height.get(), "155")
+        self.assertEqual(self.app.operations.item("prepare", "values")[2], "OP_IN_PROGRESS")
+
+    def test_error_stays_visible_through_good_status(self):
+        self.app.receive(dict(type="reply", accepted=False, code="LOCO_FEEDBACK_INVALID",
+                              details=dict(leg=3, joint=2)))
+        self.app.receive(copy.deepcopy(FIXTURE))
+        self.assertIn("RR knee pitch", self.app.error.get())
+
+    def test_operator_request_not_starved_by_due_heartbeat(self):
+        self.app.last_heartbeat_sent = 0
+        self.app.queued_action = ("get_status", None)
+        self.app.tick()
+        self.assertEqual(self.app.link.pending[2], "get_status")
+
+    def test_restart_requires_new_connection(self):
+        changed = copy.deepcopy(FIXTURE)
+        changed["status"]["boot_id"] += 1
+        with self.assertRaises(RuntimeError):
+            self.app.receive(changed)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixture")
+    args = parser.parse_args()
+    if args.fixture:
+        FIXTURE = json.loads(pathlib.Path(args.fixture).read_text())
+        UiTests.__unittest_skip__ = False
+    unittest.main(argv=[sys.argv[0]], verbosity=2)

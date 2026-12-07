@@ -1,15 +1,33 @@
-/**
- * @file locomotion_settings.h
- * @brief Reserved owner of walking settings and the future LocomotionConfig definition.
- * Diagram: F06/D07. locomotion.h currently forward-declares LocomotionConfig only.
- * Its fields, defaults and references to other settings must be reviewed first.
- * It will reference shared geometry/servo settings rather than duplicate their values.
+/** Shared preparation settings; edit robot defaults in locomotion_settings.cpp.
+ * Geometry and servo calibration keep their existing owners. Diagram: 18C.
  */
 #ifndef QUADRALEARN_LOCOMOTION_SETTINGS_H
 #define QUADRALEARN_LOCOMOTION_SETTINGS_H
 
-/* struct LocomotionConfig will be defined here once its members are agreed.
- * No empty struct, gait constants, gains or timing defaults are invented now.
- */
+#include "robot_geometry.h"
+#include "servo_configuration.h"
+#include "locomotion_types.h"
+
+/** Keep this record and its referenced configuration alive while Locomotion runs. */
+typedef struct LocomotionConfig {
+    const RobotGeometry *geometry;
+    const ServoConfiguration *servos;
+    double nominal_foot_xy_m[LEG_COUNT][2]; /**< Foot bottoms in the initial ground frame W. */
+    PostureCommand initial_posture; /**< Chassis-origin height, roll and pitch. */
+    uint64_t initial_feedback_max_age_us;
+    uint64_t control_period_us;
+    uint64_t max_update_gap_us;
+    double preparation_max_joint_speed_rad_s;
+    double preparation_min_duration_s;
+} LocomotionConfig;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/** Resolve the chosen footprint from shared hip geometry; no hardware or movement. */
+void locomotion_settings_prepare(LocomotionConfig *out, const ServoConfiguration *servos);
+#ifdef __cplusplus
+}
+#endif
 
 #endif

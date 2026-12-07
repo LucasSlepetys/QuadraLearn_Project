@@ -88,6 +88,8 @@ typedef enum {
     LOCO_RATE_LIMIT,            /**< A requested movement exceeds an allowed rate. */
     LOCO_OUTPUT_ERROR,          /**< The output service reported a failure. */
     LOCO_TIMING_ERROR,          /**< Movement timing cannot be progressed as required. */
+    LOCO_CONTROL_LINK_LOST,     /**< Remote preparation interrupted; explicit recovery required. */
+    LOCO_STAGE_UNAVAILABLE,     /**< This build stops at preparation/floor confirmation. */
     LOCO_CODE_COUNT            /**< Number of code slots; not a reported result. */
 } LocoCode;
 

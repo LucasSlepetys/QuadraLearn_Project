@@ -369,6 +369,7 @@ static void offset_tests(void)
 
     //Cached feedback changes immediately, without inventing a new ADC timestamp.
     CHECK(!servo_configuration_set_s14_offsets(&installed,0,0));
+    const ServoConfiguration zero_offsets=installed;
     voltage[1]=1.715;
     servo_feedback_initialize(&ROBOT_FEEDBACK_SETTINGS,&installed);
     for(int n=0;n<150;n++) {advance(1000);servo_feedback_update(ai_now_us);}
@@ -386,7 +387,8 @@ static void offset_tests(void)
     servo_feedback_refresh_joint(LEG_FL,JOINT_HIP_PITCH);
     servo_feedback_get_snapshot(&qa);
     CHECK(fabs(qa.joint[0][1].value_rad-qb.joint[0][1].value_rad)<1e-12);
-    CHECK(memcmp(&installed,&original,sizeof(installed))==0);
+    //Restoring zero must match zero, even when the configured default is nonzero.
+    CHECK(memcmp(&installed,&zero_offsets,sizeof(installed))==0);
 
     //A table offset cancels in HOME-relative angles when the voltage curve is linear.
     ServoCalibrationPoint linear[]={{0,0.3,2},{180,3.3,12}};
