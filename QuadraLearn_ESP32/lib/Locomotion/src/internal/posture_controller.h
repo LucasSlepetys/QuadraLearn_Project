@@ -6,6 +6,7 @@
 typedef struct {
     PostureCommand current, goal;
     double foot_bottom_W_m[LEG_COUNT][3];
+    double body_xy_W_m[2], heading_rad; /**< Preserve translation after a support trial. */
     double coefficient[3][6], velocity[3];
     double elapsed_s, duration_s;
     uint64_t updated_at_us;

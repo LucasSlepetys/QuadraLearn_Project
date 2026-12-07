@@ -11,8 +11,8 @@ static const double FOOT_OFFSET_M[LEG_COUNT][2] = {
     {-0.035, 0.020}, {-0.035, -0.020},
     {-0.035, 0.020}, {-0.035, -0.020}
 };
-//Initial chassis-origin height above the planned floor [m], about 150 mm at the hips.
-static const double INITIAL_BODY_HEIGHT_M = 0.1608;
+//Initial chassis-origin height [m]; baseline from the successful support-step tests.
+static const double INITIAL_BODY_HEIGHT_M = 0.150;
 //Initial body attitude [degrees]; PC requests may replace this before preparation.
 static const double INITIAL_ROLL_DEG = 0.0, INITIAL_PITCH_DEG = 0.0;
 //Peak commanded joint speed [degrees/s]; the smooth ramp starts and ends at rest.
@@ -37,15 +37,34 @@ static const double ATTITUDE_KP[2] = {0.2, 0.2};
 //D [s]: damp angular motion relative to the moving reference.
 static const double ATTITUDE_KD_S[2] = {0.0, 0.0};
 //I [1/s]: persistent-error correction; zero also disables accumulation.
-static const double ATTITUDE_KI_PER_S[2] = {0.5, 0.5};
+static const double ATTITUDE_KI_PER_S[2] = {0.1, 0.1};
 //Maximum extra tilt [degrees]; reaching this bound reports LIMITED.
 static const double ATTITUDE_MAX_CORRECTION_DEG[2] = {8.0, 8.0};
 //Maximum change in extra tilt [degrees/s]; the combined joint cap still applies.
 static const double ATTITUDE_MAX_RATE_DEG_S[2] = {10.0, 10.0};
-//Maximum I contribution [degrees], only used if Ki is later made nonzero.
+//Maximum I contribution [degrees]; accumulation is disabled when Ki is zero.
 static const double ATTITUDE_MAX_INTEGRAL_DEG[2] = {8.0, 8.0};
 //Older roll, pitch or gyro pauses the whole adjustment; Apply explicitly recovers.
 static const uint64_t ATTITUDE_MAX_IMU_AGE_US = 150000;
+
+//Requested predicted support margin [m]; an additional CoM allowance is added below.
+static const double SUPPORT_MARGIN_M = 0.030;
+//Extra body translation [m], relative to the automatic target: FL, FR, RL, RR.
+static const double SUPPORT_TRIM_FORWARD_M[LEG_COUNT] = {0,0,0,0};
+//Positive is left, for every leg [m]; negative is right.
+static const double SUPPORT_TRIM_LEFT_M[LEG_COUNT] = {0,0,0,0};
+//Maximum distance from the standing body origin [m], including the trim.
+static const double SUPPORT_MAXIMUM_SHIFT_M = 0.080;
+//Peak planned horizontal body speed [m/s]; joint rates may extend the move.
+static const double SUPPORT_SHIFT_SPEED_M_S = 0.030;
+//Foot-bottom clearance and forward step [m]; lift-only ignores the step distance.
+static const double SUPPORT_SWING_LIFT_M = 0.030, SUPPORT_STEP_FORWARD_M = 0.020;
+//Peak planned lift/step/lower speed [m/s].
+static const double SUPPORT_FOOT_SPEED_M_S = 0.030;
+//Extra inset [m] for imperfect CoM knowledge; this is not a measured error bound.
+static const double SUPPORT_COM_ALLOWANCE_M = 0.002;
+//Preview extra roll/pitch [degrees] around the current correction; runtime checks remain active.
+static const double SUPPORT_CORRECTION_RESERVE_DEG = 1.0;
 
 void locomotion_settings_prepare(LocomotionConfig *out, const ServoConfiguration *servos)
 {
@@ -70,6 +89,18 @@ void locomotion_settings_prepare(LocomotionConfig *out, const ServoConfiguration
     out->posture_min_duration_s = POSTURE_MIN_DURATION_S;
     out->attitude.enabled = ATTITUDE_ENABLED;
     out->attitude.max_imu_age_us = ATTITUDE_MAX_IMU_AGE_US;
+    out->support.margin_m = SUPPORT_MARGIN_M;
+    out->support.maximum_shift_m = SUPPORT_MAXIMUM_SHIFT_M;
+    out->support.shift_speed_m_s = SUPPORT_SHIFT_SPEED_M_S;
+    out->support.swing_lift_m = SUPPORT_SWING_LIFT_M;
+    out->support.step_forward_m = SUPPORT_STEP_FORWARD_M;
+    out->support.foot_speed_m_s = SUPPORT_FOOT_SPEED_M_S;
+    out->support.com_allowance_m = SUPPORT_COM_ALLOWANCE_M;
+    out->support.correction_reserve_rad = SUPPORT_CORRECTION_RESERVE_DEG*r;
+    for (int l=0;l<LEG_COUNT;l++) {
+        out->support.trim_forward_m[l] = SUPPORT_TRIM_FORWARD_M[l];
+        out->support.trim_left_m[l] = SUPPORT_TRIM_LEFT_M[l];
+    }
     for (int k=0; k<2; k++) {
         out->attitude.kp[k] = ATTITUDE_KP[k];
         out->attitude.kd_s[k] = ATTITUDE_KD_S[k];

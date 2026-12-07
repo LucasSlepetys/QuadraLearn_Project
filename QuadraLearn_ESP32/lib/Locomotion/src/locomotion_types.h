@@ -90,6 +90,10 @@ typedef enum {
     LOCO_TIMING_ERROR,          /**< Movement timing cannot be progressed as required. */
     LOCO_CONTROL_LINK_LOST,     /**< Remote movement interrupted; explicit recovery required. */
     LOCO_STAGE_UNAVAILABLE,     /**< Walking is not implemented yet. */
+    LOCO_SUPPORT_GEOMETRY,      /**< Planned contacts cannot form a flat support polygon. */
+    LOCO_SUPPORT_MARGIN,        /**< Estimated CoM is outside the required inset support. */
+    LOCO_SHIFT_LIMIT,           /**< Horizontal shift exceeds its configured bound. */
+    LOCO_TRIAL_BUSY,            /**< Finish or recover the single-leg trial first. */
     LOCO_CODE_COUNT            /**< Number of code slots; not a reported result. */
 } LocoCode;
 
@@ -241,7 +245,8 @@ typedef enum {
     STATE_STOPPING,       /**< Explicit stop and nominal-footprint return; Start is off. */
     STATE_FAULT_STOPPING,
     STATE_FAULT_HOLD,
-    STATE_DISABLING_PWM
+    STATE_DISABLING_PWM,
+    STATE_SUPPORT_TEST  /**< A finite trial; continuous walking permission remains off. */
 } LocoState;
 
 /** @brief Aggregate output state derived from the output service, not servo power. S02. */

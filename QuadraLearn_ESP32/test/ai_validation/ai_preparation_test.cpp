@@ -45,6 +45,10 @@ static void setup(void)
     CHECK(servo_configuration_prepare(&installed)==12);
     locomotion_settings_prepare(&config,&installed);
     config.attitude.enabled=AI_TEST_ATTITUDE!=0; //Keep existing open-loop regression cases separate.
+#ifndef AI_TEST_USER_ATTITUDE
+    //The original PID tests exercise I=0 first, independently of tuned robot defaults.
+    config.attitude.ki_per_s[0]=config.attitude.ki_per_s[1]=0;
+#endif
     for(int l=0;l<4;l++) for(int j=0;j<3;j++) {
         const ServoJointLimits *v=&installed.joint[l][j].limits;
         CHECK(v->available);
@@ -262,7 +266,7 @@ static void protocol_case(const char *fixture)
     expect(wire(8,"locomotion","disable_pwm").c_str(),"LOCO_OK",1);
     CHECK(state().state==STATE_DISABLING_PWM);tick();tick();CHECK(state().state==STATE_DISABLED);
     //Long lines and trailing garbage cannot become commands.
-    expect((std::string(700,'x')).c_str(),"COMM_LINE_TOO_LONG",0);
+    expect((std::string(COMMUNICATION_RX_CAPACITY+100,'x')).c_str(),"COMM_LINE_TOO_LONG",0);
     expect("{\"version\":1} garbage","COMM_BAD_JSON",0);
     CHECK(instructions==1); //Only explicit disable; no automatic enable.
 }

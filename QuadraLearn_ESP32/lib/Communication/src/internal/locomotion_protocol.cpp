@@ -20,7 +20,8 @@ const char *locomotion_protocol_code_name(LocoCode code)
         "LOCO_NOT_PREPARED","LOCO_NOT_ON_FLOOR","LOCO_POSTURE_BUSY","LOCO_STOPPING","LOCO_PWM_NOT_READY",
         "LOCO_BLOCKING_FAULT","LOCO_FEEDBACK_INVALID","LOCO_FEEDBACK_STALE","LOCO_IMU_INVALID",
         "LOCO_IMU_STALE","LOCO_UNREACHABLE_TARGET","LOCO_JOINT_LIMIT","LOCO_RATE_LIMIT",
-        "LOCO_OUTPUT_ERROR","LOCO_TIMING_ERROR","LOCO_CONTROL_LINK_LOST","LOCO_STAGE_UNAVAILABLE"
+        "LOCO_OUTPUT_ERROR","LOCO_TIMING_ERROR","LOCO_CONTROL_LINK_LOST","LOCO_STAGE_UNAVAILABLE",
+        "LOCO_SUPPORT_GEOMETRY","LOCO_SUPPORT_MARGIN","LOCO_SHIFT_LIMIT","LOCO_TRIAL_BUSY"
     };
     static_assert(sizeof(names)/sizeof(names[0])==LOCO_CODE_COUNT,"Update wire code names");
     return safe_name(code,names,LOCO_CODE_COUNT);
@@ -160,12 +161,12 @@ cJSON *locomotion_protocol_write_status(void)
     static LocomotionStatus s;
     locomotion_get_status(&s);
     static const char *const states[] = {"STATE_DISABLED","STATE_PREPARING","STATE_WAITING_FOR_FLOOR","STATE_STANDING",
-        "STATE_WALKING","STATE_PAUSING","STATE_STOPPING","STATE_FAULT_STOPPING","STATE_FAULT_HOLD","STATE_DISABLING_PWM"};
+        "STATE_WALKING","STATE_PAUSING","STATE_STOPPING","STATE_FAULT_STOPPING","STATE_FAULT_HOLD","STATE_DISABLING_PWM","STATE_SUPPORT_TEST"};
     static const char *const pwm[] = {"PWM_UNKNOWN","PWM_DISABLED","PWM_ENABLING","PWM_ENABLED","PWM_DISABLING","PWM_PARTIAL"};
     static const char *const commands[] = {"set_posture","select_gait","set_motion","prepare","confirm_on_floor","start","stop","disable_pwm"};
     cJSON *o = cJSON_CreateObject();
     number(o,"boot_id",s.boot_id); number(o,"update_seq",(double)s.update_seq); number(o,"timestamp_us",(double)s.timestamp_us);
-    cJSON_AddStringToObject(o,"state",safe_name(s.state,states,10));
+    cJSON_AddStringToObject(o,"state",safe_name(s.state,states,11));
     cJSON_AddStringToObject(o,"pwm_state",safe_name(s.pwm_state,pwm,6));
     cJSON_AddBoolToObject(o,"prepared",s.prepared); cJSON_AddBoolToObject(o,"floor_confirmed",s.floor_confirmed);
     cJSON_AddBoolToObject(o,"start_active",s.start_active); cJSON_AddBoolToObject(o,"ready_for_start",s.ready_for_start);

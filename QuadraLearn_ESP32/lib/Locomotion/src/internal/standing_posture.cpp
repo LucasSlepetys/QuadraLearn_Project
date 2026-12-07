@@ -55,12 +55,22 @@ RequestResult standing_calculate_targets(const LocomotionConfig *config,
 RequestResult standing_calculate_targets_at_feet(const LocomotionConfig *config,
     const PostureCommand *posture, const double foot_bottom_W_m[LEG_COUNT][3], JointAngles *out)
 {
-    if (!config || !config->geometry || !posture || !foot_bottom_W_m || !out) return result(LOCO_INVALID_ARGUMENT);
+    const double xy[2]={0,0};
+    return standing_calculate_targets_at_pose(config,posture,xy,0,foot_bottom_W_m,out);
+}
+
+RequestResult standing_calculate_targets_at_pose(const LocomotionConfig *config,
+    const PostureCommand *posture, const double body_xy_W_m[2], double heading_rad,
+    const double foot_bottom_W_m[LEG_COUNT][3], JointAngles *out)
+{
+    if (!config || !config->geometry || !posture || !foot_bottom_W_m || !body_xy_W_m || !out) return result(LOCO_INVALID_ARGUMENT);
+    if (!isfinite(body_xy_W_m[0]) || !isfinite(body_xy_W_m[1]) || !isfinite(heading_rad)) return result(LOCO_INVALID_ARGUMENT);
     if (!isfinite(posture->height_m) || posture->height_m<=0
         || !isfinite(posture->roll_rad) || !isfinite(posture->pitch_rad)) return result(LOCO_INVALID_ARGUMENT);
     const double h = posture->height_m, phi = posture->roll_rad, theta = posture->pitch_rad;
-    double b_W[3] = {0,0,h}, R_WB[3][3];
-    if (body_rotation_matrix(0,theta,phi,R_WB)!=KINEMATICS_OK) return result(LOCO_INVALID_ARGUMENT);
+    double b_W[3] = {body_xy_W_m[0],body_xy_W_m[1],h}, R_WB[3][3];
+    double psi=heading_rad;
+    if (body_rotation_matrix(psi,theta,phi,R_WB)!=KINEMATICS_OK) return result(LOCO_INVALID_ARGUMENT);
     JointAngles q_g = {};
     for (int l=0; l<LEG_COUNT; l++) {
         const LegGeometry *g = &config->geometry->leg[l];

@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 
-def fault_message(fault):
+def fault_message(fault, recovery_action="Apply posture explicitly"):
     code = fault.get("code", "Unknown fault")
     detail = fault.get("imu", {})
     if not detail:
@@ -19,7 +19,7 @@ def fault_message(fault):
         text += f" — epoch {detail.get('expected_epoch')} → {detail.get('reference_epoch')}"
     elif cause == "FUTURE_TIME":
         text += " — sample timestamp is ahead of the control clock"
-    text += ". Complete adjustment PAUSED; PWM holds. Restore valid IMU data, then Apply posture explicitly."
+    text += f". Complete adjustment PAUSED; PWM holds. Restore valid IMU data, then {recovery_action}."
     return text
 
 

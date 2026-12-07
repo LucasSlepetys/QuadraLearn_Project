@@ -18,6 +18,7 @@ static const LocomotionConfig *locomotion_config;
 static char pending_reply[COMMUNICATION_TX_CAPACITY];
 static int reply_pending;
 static uint64_t last_status_us;
+static const RequestRouterExtension *extension;
 
 static int same(const char *a, const char *b) { return a && strcmp(a,b)==0; }
 static const char *string(const cJSON *o, const char *key)
@@ -63,7 +64,7 @@ static cJSON *system_reply(uint32_t id, const char *command)
     cJSON *o = basic_reply(1,id,"system",1,"COMM_OK");
     if (same(command,"get_info")) {
         cJSON *info = cJSON_AddObjectToObject(o,"info");
-        cJSON_AddStringToObject(info,"application","robot_preparation");
+        cJSON_AddStringToObject(info,"application",extension ? extension->application : "robot_preparation");
         cJSON_AddStringToObject(info,"stage","grounded_posture_and_imu_correction");
         cJSON_AddBoolToObject(info,"grounded_posture_available",1);
         cJSON_AddNumberToObject(info,"baud_rate",config->baud_rate);
@@ -85,6 +86,7 @@ static cJSON *system_reply(uint32_t id, const char *command)
             const double *values[]={s->kp,s->kd_s,s->ki_per_s,s->max_correction_rad,s->max_rate_rad_s,s->max_integral_rad};
             for (int n=0; n<6; n++) cJSON_AddItemToObject(a,keys[n],cJSON_CreateDoubleArray(values[n],2));
         }
+        if (extension && extension->add_info) extension->add_info(info);
     }
     return o;
 }
@@ -124,8 +126,17 @@ static void dispatch(const char *line, uint64_t now_us)
             result.request_id = id; result.code = LOCO_CONTROL_LINK_LOST; result.leg = LEG_NONE; result.joint = JOINT_NONE;
         } else error = locomotion_protocol_handle(command,params,&request,&result,&include_status);
         if (error) error_reply(1,id,module,error);
-        else retain_reply(locomotion_protocol_write_reply(&result,include_status),1,id,module);
-    } else error_reply(1,id,module,"COMM_UNKNOWN_MODULE");
+        else {
+            cJSON *o=locomotion_protocol_write_reply(&result,include_status);
+            if (include_status && extension && extension->add_status)
+                extension->add_status(cJSON_GetObjectItemCaseSensitive(o,"status"));
+            retain_reply(o,1,id,module);
+        }
+    } else {
+        cJSON *o=extension && extension->handle ? extension->handle(module,command,params,id,now_us,link.healthy) : NULL;
+        if (o) retain_reply(o,1,id,module);
+        else error_reply(1,id,module,"COMM_UNKNOWN_MODULE");
+    }
     cJSON_Delete(message);
 }
 
@@ -134,7 +145,7 @@ void request_router_initialize(const CommunicationSettings *settings, const Loco
     config = settings; locomotion_config=locomotion_settings;
     if (!config || !config->heartbeat_interval_us || config->heartbeat_timeout_us<=config->heartbeat_interval_us
         || !config->status_period_us) config = NULL;
-    memset(&link,0,sizeof(link)); reply_pending = 0; last_status_us = 0;
+    memset(&link,0,sizeof(link)); reply_pending = 0; last_status_us = 0;extension=NULL;
 }
 
 void request_router_update(uint64_t now_us)
@@ -158,7 +169,9 @@ void request_router_update(uint64_t now_us)
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o,"version",1); cJSON_AddStringToObject(o,"type","status");
     cJSON_AddStringToObject(o,"module","locomotion");
-    cJSON_AddItemToObject(o,"status",locomotion_protocol_write_status());
+    cJSON *state=locomotion_protocol_write_status();
+    if (extension && extension->add_status) extension->add_status(state);
+    cJSON_AddItemToObject(o,"status",state);
     int ok = cJSON_PrintPreallocated(o,pending_reply,sizeof(pending_reply)-1,0);
     cJSON_Delete(o);
     if (ok) communication_queue_line(pending_reply);
@@ -166,3 +179,4 @@ void request_router_update(uint64_t now_us)
 }
 
 void request_router_get_link_snapshot(ControlLinkSnapshot *out) { if (out) *out = link; }
+void request_router_set_extension(const RequestRouterExtension *value) { extension=value; }

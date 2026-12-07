@@ -12,6 +12,9 @@
 #include "locomotion.h"
 #include "communication.h"
 #include "request_router.h"
+#ifdef QUADRALEARN_SUPPORT_STEP
+#include "../bench/support_step/support_step_app.h"
+#endif
 
 static ServoConfiguration installed;
 static LocomotionConfig settings;
@@ -38,6 +41,9 @@ void setup(void)
     ServoOutputInstruction instruction;
     locomotion_update((uint64_t)esp_timer_get_time(),&feedback,&imu,&output,&instruction);
     request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&settings);
+#ifdef QUADRALEARN_SUPPORT_STEP
+    support_step_app_initialize();
+#endif
 }
 
 void loop(void)

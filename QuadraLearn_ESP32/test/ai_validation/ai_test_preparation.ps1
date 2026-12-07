@@ -1,6 +1,6 @@
 # AI VALIDATION ONLY: optional/removable simulated preparation and protocol checks.
 # No upload, serial connection or physical PWM. Uses installed calibration/geometry.
-param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='', [string]$AttitudeFixturePath='')
+param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='', [string]$AttitudeFixturePath='', [string]$SupportFixturePath='')
 $ErrorActionPreference='Stop'
 $firmwareRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $libRoot=Join-Path $firmwareRoot 'lib'
@@ -13,6 +13,7 @@ Get-ChildItem -LiteralPath $libRoot -Directory | ForEach-Object {
 $sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
     'Locomotion\src\internal\posture_controller.cpp','Locomotion\src\internal\attitude_correction.cpp',
+    'Locomotion\src\internal\support_shift.cpp','Locomotion\src\internal\support_step.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
     'Kinematics\src\inverse_kinematics.cpp','Kinematics\src\forward_kinematics.cpp',
@@ -27,6 +28,15 @@ $binary=Join-Path $out 'preparation.exe'
 $savedPath=$env:PATH
 try {
     $env:PATH=(Split-Path -Parent $CppCompiler)+';'+$savedPath
+    $supportSources=@((Join-Path $PSScriptRoot 'ai_support_step_test.cpp'))+$sources[1..($sources.Length-1)]
+    $supportSources+=Join-Path $firmwareRoot 'src\bench\support_step\support_step_app.cpp'
+    $supportBinary=Join-Path $out 'support_step.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @supportSources '-o' $supportBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI support-step build failed.' }
+    foreach($case in @('geometry','sequence','recovery','reject','stale','tuning_wire','wire')) {
+        & $supportBinary $case $SupportFixturePath
+        if($LASTEXITCODE -ne 0) { throw "AI support-step test failed: $case" }
+    }
     & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources '-o' $binary
     if($LASTEXITCODE -ne 0) { throw 'AI preparation build failed; see compiler output above.' }
     foreach($case in @('math','lifecycle','faults','protocol','invalid_config')) {
@@ -62,5 +72,11 @@ try {
     if($LASTEXITCODE -ne 0) { throw 'AI application build failed; see compiler output above.' }
     & $appBinary
     if($LASTEXITCODE -ne 0) { throw 'AI normal application checks failed.' }
+    $trialAppSources=$appSources+@((Join-Path $firmwareRoot 'src\bench\support_step\support_step_app.cpp'))
+    $trialAppBinary=Join-Path $out 'support_application.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' '-DQUADRALEARN_SUPPORT_STEP' @appIncludes @trialAppSources '-o' $trialAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI trial application build failed.' }
+    & $trialAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI trial application checks failed.' }
 } finally { $env:PATH=$savedPath }
 Write-Host "AI-only temporary build: $out"

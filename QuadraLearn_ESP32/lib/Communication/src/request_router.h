@@ -7,6 +7,16 @@
 #include <stdint.h>
 #include "communication_settings.h"
 struct LocomotionConfig;
+struct cJSON;
+
+/** Optional app-owned routes. Only the trial app registers its extra commands. */
+typedef struct {
+    const char *application;
+    struct cJSON *(*handle)(const char *module, const char *command, const struct cJSON *params,
+        uint32_t request_id, uint64_t now_us, bool link_healthy);
+    void (*add_status)(struct cJSON *status);
+    void (*add_info)(struct cJSON *info);
+} RequestRouterExtension;
 
 typedef struct {
     bool heartbeat_seen;
@@ -24,6 +34,8 @@ void request_router_initialize(const CommunicationSettings *settings, const stru
 void request_router_update(uint64_t now_us);
 /** Copy cached health; no UART reading, timestamp refresh or flag clearing. */
 void request_router_get_link_snapshot(ControlLinkSnapshot *out);
+/** Register after initialize; lifetime must cover the application. No second UART reader. */
+void request_router_set_extension(const RequestRouterExtension *extension);
 #ifdef __cplusplus
 }
 #endif

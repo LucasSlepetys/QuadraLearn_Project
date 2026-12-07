@@ -42,6 +42,12 @@ def describe_result(message):
 
 
 class RobotApp:
+    application_id = "robot_preparation"
+    environment = "robot"
+    window_title = "QuadraLearn - normal robot posture"
+    heading = "Robot preparation and posture"
+    export_name = "robot_attitude_observation.json"
+
     def __init__(self, root):
         self.root, self.link = root, RobotLink()
         self.info = None
@@ -61,7 +67,7 @@ class RobotApp:
         self.pitch = tk.StringVar()
         self.supported = tk.BooleanVar(value=False)
         self.connection_text = tk.StringVar(value="Disconnected")
-        self.state_text = tk.StringVar(value="Upload env:robot; outputs start disabled.")
+        self.state_text = tk.StringVar(value=f"Upload env:{self.environment}; outputs start disabled.")
         self.progress_text = tk.StringVar(value="No preparation requested.")
         self.posture_text = tk.StringVar(value="Defaults will be read from the ESP32.")
         self.planned_text = tk.StringVar(value="Planned posture unavailable before preparation.")
@@ -69,12 +75,12 @@ class RobotApp:
         self.warning = tk.StringVar()
         self.error = tk.StringVar(value="No errors.")
         self.result = tk.StringVar()
-        root.title("QuadraLearn - normal robot posture")
+        root.title(self.window_title)
         root.geometry("1000x920")
         root.minsize(940, 720)
         outer = ttk.Frame(root, padding=14)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Robot preparation and posture", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(outer, text=self.heading, font=("Segoe UI", 18, "bold")).pack(anchor="w")
         ttk.Label(outer, text="Support the body with all feet clear → Prepare → place on the floor → On the floor.",
                   wraplength=950).pack(anchor="w", pady=6)
         connection = ttk.Frame(outer)
@@ -118,6 +124,7 @@ class RobotApp:
         ttk.Label(errors, textvariable=self.error, foreground="#b00020", wraplength=820).pack(side="left", fill="x", expand=True)
         ttk.Button(errors, text="Clear display", command=lambda: self.error.set("No errors.")).pack(side="right")
         tabs = ttk.Notebook(outer)
+        self.tabs = tabs
         tabs.pack(fill="both", expand=True, pady=5)
         overview = ttk.Frame(tabs, padding=5)
         self.attitude_panel = AttitudePanel(tabs)
@@ -182,14 +189,14 @@ class RobotApp:
         self.connection_text.set("Disconnected — movement will not resume automatically.")
         self.refresh_controls()
 
-    def queue(self, command, params=None):
+    def queue(self, command, params=None, module="locomotion"):
         if not self.link.connected or not self.info:
             self.error.set("Connect and wait for the firmware information.")
             return
         if self.queued_action:
             self.error.set("An operator request is already queued.")
             return
-        self.queued_action = (command, params)
+        self.queued_action = (command, params) if module == "locomotion" else (command, params, module)
         self.refresh_controls()
 
     def apply_posture(self):
@@ -227,8 +234,8 @@ class RobotApp:
                 self.error.set(describe_result(message))
             elif command == "get_info":
                 info = message.get("info", {})
-                if info.get("application") != "robot_preparation":
-                    raise ValueError("Upload env:robot; this window does not control a bench build.")
+                if info.get("application") != self.application_id:
+                    raise ValueError(f"Upload env:{self.environment}; this window requires its matching firmware.")
                 for key in ("heartbeat_interval_us", "heartbeat_timeout_us", "status_period_us"):
                     if not isinstance(info.get(key), (int, float)) or info[key] <= 0:
                         raise ValueError("Firmware did not provide valid communication timing.")
@@ -325,9 +332,10 @@ class RobotApp:
                 if not self.heartbeat_confirmed:
                     self.send("system", "heartbeat")
                 elif self.queued_action:
-                    command, params = self.queued_action
+                    command, params = self.queued_action[:2]
+                    module = self.queued_action[2] if len(self.queued_action) > 2 else "locomotion"
                     self.queued_action = None
-                    self.send("locomotion", command, params)
+                    self.send(module, command, params)
                 elif due:
                     self.send("system", "heartbeat")
         except Exception as exc:
@@ -337,11 +345,11 @@ class RobotApp:
         self.root.after(20, self.tick)
 
     def export(self):
-        filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile="robot_attitude_observation.json",
+        filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile=self.export_name,
                                               filetypes=[("JSON", "*.json")])
         if filename:
             with open(filename, "w", encoding="utf-8") as file:
-                json.dump(dict(application="robot_preparation", info=self.info, status=self.status,
+                json.dump(dict(application=self.application_id, info=self.info, status=self.status,
                                last_error=self.error.get(), history=self.history), file, indent=2, allow_nan=False)
 
     def close(self):

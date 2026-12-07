@@ -44,7 +44,7 @@ RequestResult posture_controller_set_target(PostureController *state,
 {
     if (!state || !state->valid || !goal || !settings_valid(config)) return result(LOCO_INVALID_CONFIGURATION);
     JointAngles q_g;
-    RequestResult r = standing_calculate_targets_at_feet(config,goal,state->foot_bottom_W_m,&q_g);
+    RequestResult r = standing_calculate_targets_at_pose(config,goal,state->body_xy_W_m,state->heading_rad,state->foot_bottom_W_m,&q_g);
     if (!r.accepted) return r;
     double x_s[3], x_g[3]; values(&state->current,x_s); values(goal,x_g);
     double v_max[3] = {config->posture_height_speed_m_s,
@@ -95,7 +95,7 @@ RequestResult posture_controller_sample(PostureController *state,
         PostureCommand pose = {x[0],x[1],x[2]};
         if (t>=T) { pose=state->goal; values(&pose,x); memset(v,0,sizeof(v)); }
         JointAngles q;
-        RequestResult r = standing_calculate_targets_at_feet(config,&pose,state->foot_bottom_W_m,&q);
+        RequestResult r = standing_calculate_targets_at_pose(config,&pose,state->body_xy_W_m,state->heading_rad,state->foot_bottom_W_m,&q);
         if (!r.accepted) return r;
         int rate_ok = 1;
         for (int k=0; k<3; k++)

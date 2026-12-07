@@ -12,6 +12,7 @@
 #undef main
 
 #include "locomotion.h"
+#include "locomotion_trial.h"
 #include "forward_kinematics.h"
 #include "internal/standing_posture.h"
 
@@ -116,6 +117,34 @@ int main(void)
     run_robot(5000000);
     CHECK(normal_state().state==STATE_STANDING && normal_state().attitude.active);
     ControlLinkSnapshot health;request_router_get_link_snapshot(&health);CHECK(health.healthy);
+#ifdef QUADRALEARN_SUPPORT_STEP
+    enqueue("support_step","run","{\"leg\":\"FR\",\"mode\":\"small_step\"}");
+    run_robot(30000);
+    SupportTrialStatus trial_state;
+    locomotion_trial_get_status(&trial_state);
+    for(int n=0;n<10 && !trial_state.busy;n++) { run_robot(100000);locomotion_trial_get_status(&trial_state); }
+    if(!trial_state.busy) printf("Trial admission state=%d code=%d wire tail=%s\n",normal_state().state,trial_state.last_result.code,
+        Serial.bench_output.substr(Serial.bench_output.size()>2000 ? Serial.bench_output.size()-2000 : 0).c_str());
+    CHECK(trial_state.busy);
+    for(int n=0;n<200 && trial_state.phase!=SUPPORT_RAISED_HOLD;n++) {
+        run_robot(100000);locomotion_trial_get_status(&trial_state);
+    }
+    CHECK(trial_state.phase==SUPPORT_RAISED_HOLD);
+    CHECK(normal_state().attitude.active && normal_state().planned_posture.height_m==.1608);
+    //Link loss with a foot up never detaches PWM or resumes on a heartbeat.
+    run_robot(1700000,0);locomotion_trial_get_status(&trial_state);
+    CHECK(trial_state.paused && normal_state().state==STATE_FAULT_HOLD);
+    int held_writes=writes;run_robot(250000);CHECK(writes==held_writes);
+    for(int n=0;n<12;n++) CHECK(attached[n]);
+    enqueue("support_step","recover_land");run_robot(30000);
+    locomotion_trial_get_status(&trial_state);
+    for(int n=0;n<200 && trial_state.busy;n++) {
+        run_robot(100000);locomotion_trial_get_status(&trial_state);
+    }
+    CHECK(trial_state.result==OP_COMPLETED && trial_state.all_feet_down);
+    CHECK(normal_state().attitude.active && normal_state().state==STATE_STANDING);
+    request_router_get_link_snapshot(&health);CHECK(health.healthy);
+#endif
     Serial.clock_us=NULL;Serial.queued=0;run_robot(100000);
     normal_disable();CHECK(clipped==0);
     voltage[1]=original_voltage;run_robot(120000);

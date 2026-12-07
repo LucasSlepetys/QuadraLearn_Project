@@ -16,6 +16,16 @@ typedef struct {
     uint64_t max_imu_age_us; /**< Each required orientation/gyro measurement. */
 } AttitudeCorrectionSettings;
 
+/** Shared support/foot-path defaults, also used by the single-leg trial. */
+typedef struct {
+    double margin_m; /**< Required predicted distance inward from every support edge. */
+    double trim_forward_m[LEG_COUNT], trim_left_m[LEG_COUNT]; /**< Per-leg body shift trim. */
+    double maximum_shift_m, shift_speed_m_s;
+    double swing_lift_m, step_forward_m, foot_speed_m_s;
+    double com_allowance_m; /**< Additional horizontal allowance for the CoM estimate. */
+    double correction_reserve_rad; /**< Preview around the held correction, not a new PID cap. */
+} SupportShiftSettings;
+
 /** Keep this record and its referenced configuration alive while Locomotion runs. */
 typedef struct LocomotionConfig {
     const RobotGeometry *geometry;
@@ -31,6 +41,7 @@ typedef struct LocomotionConfig {
     double posture_angle_speed_rad_s;
     double posture_min_duration_s;
     AttitudeCorrectionSettings attitude; /**< Grounded correction; no new sensor service. */
+    SupportShiftSettings support; /**< Shared shift and foot-path defaults. */
 } LocomotionConfig;
 
 #ifdef __cplusplus

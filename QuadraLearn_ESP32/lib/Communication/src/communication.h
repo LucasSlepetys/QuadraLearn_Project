@@ -3,7 +3,7 @@
  * @brief Bounded UART line transport, reused by the bench and future normal app.
  * Diagram: 10 PC/ESP32 link; 11 shared Communication.
  * It moves complete JSON lines; application code decides what commands mean.
- * Normal locomotion command dispatch remains to implement separately.
+ * Production and optional trial adapters interpret requests in request_router.
  */
 #ifndef QUADRALEARN_COMMUNICATION_H
 #define QUADRALEARN_COMMUNICATION_H
@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 /* Fixed message storage, not robot movement limits. One message queued at a time. */
-#define COMMUNICATION_RX_CAPACITY 512
+#define COMMUNICATION_RX_CAPACITY 1024
 #define COMMUNICATION_TX_CAPACITY 6144
 
 #ifdef __cplusplus

@@ -9,6 +9,8 @@
 #include "internal/standing_posture.h"
 #include "internal/posture_controller.h"
 #include "internal/attitude_correction.h"
+#include "internal/support_step.h"
+#include "coordinate_transform.h"
 #include <math.h>
 #include <string.h>
 
@@ -28,6 +30,18 @@ static PrepareStep step;
 static int initialized, configured, primed, captured_valid, waiting_output, disable_requested;
 static uint32_t sequence, awaited_sequence;
 static uint64_t last_update_us, last_target_us, sent_at_us;
+static SupportTrialStatus trial;
+static SupportStepTiming trial_timing;
+static SupportStepMotion trial_motion, trial_checked, trial_candidate;
+static SupportStepPreview trial_preview;
+static SupportStepPose trial_pose, trial_pose_candidate;
+static RequestContext trial_request;
+enum TrialAction { TRIAL_NONE, TRIAL_PREVIEW, TRIAL_RUN, TRIAL_STOP, TRIAL_RECOVER };
+static TrialAction trial_action, trial_check_action;
+static int trial_checking, trial_output_pending, trial_has_pose;
+
+static int grounded_state(void) { return status.state==STATE_STANDING || status.state==STATE_SUPPORT_TEST; }
+static int trial_locked(void) { return trial.busy || trial.paused; }
 
 static RequestResult reply(const RequestContext *request, LocoCode code, int accepted=0)
 {
@@ -63,7 +77,7 @@ static void refresh_attitude(void)
 {
     AttitudeCorrectionStatus *a=&status.attitude;
     a->enabled=configured && config->attitude.enabled;
-    a->active=a->enabled && status.floor_confirmed && status.state==STATE_STANDING;
+    a->active=a->enabled && status.floor_confirmed && grounded_state();
     a->recovery_required=a->enabled && status.floor_confirmed && status.state==STATE_FAULT_HOLD;
     a->reference_posture=posture.valid ? posture.current : status.requested_posture;
     a->measured_roll=imu_cache.roll; a->measured_pitch=imu_cache.pitch;
@@ -98,9 +112,13 @@ static void refresh_flags(void)
     status.readiness_reason[LOCO_POSTURE_BUSY] = status.floor_confirmed
         && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;
     for (int l=0; l<LEG_COUNT; l++) {
-        status.leg[l].valid = status.floor_confirmed;
-        status.leg[l].phase = PHASE_STANCE;
-        status.leg[l].lift_off = status.leg[l].touchdown = false;
+        LegPhase phase=trial_has_pose && !(trial_pose.support_mask&(1u<<l)) ? PHASE_SWING : PHASE_STANCE;
+        LegPhaseStatus *s=&status.leg[l];
+        if (s->valid && status.floor_confirmed && s->phase!=phase) {
+            s->transition_count++;
+            s->lift_off=phase==PHASE_SWING;s->touchdown=phase==PHASE_STANCE;
+        }
+        s->valid=status.floor_confirmed;s->phase=phase;
     }
 }
 
@@ -124,6 +142,12 @@ static void fault(LocoCode code, uint64_t now_us, int leg=-1, int joint=-1)
     posture_controller_hold(&posture);
     attitude_correction_hold(&attitude,now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
+    trial_output_pending=0;
+    if (trial.busy || trial.paused || status.state==STATE_SUPPORT_TEST) {
+        trial.busy=false;trial.paused=true;trial.phase=SUPPORT_PAUSED;trial.result=OP_FAILED;
+        trial.last_result=reply(&trial_request,code);trial.last_result.leg=(LegId)leg;trial.last_result.joint=(JointId)joint;
+        trial_action=trial_check_action=TRIAL_NONE;trial_checking=0;
+    }
     if (code==LOCO_OUTPUT_ERROR) status.planned_posture_valid = false;
     status.state = STATE_FAULT_HOLD;
     step = PREP_IDLE; waiting_output = disable_requested = 0;
@@ -152,7 +176,7 @@ static void update_feedback_warnings(uint64_t now_us)
         ProblemStatus *p = &status.problem[code];
         p->active = true; p->severity = SEVERITY_WARNING;
         p->response = status.state==STATE_PREPARING
-            || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+            || status.state==STATE_SUPPORT_TEST || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
             ? RESPONSE_CONTINUING : RESPONSE_HOLDING_TARGETS;
         p->affected_leg[l] = p->affected_joint[l][j] = true;
     }
@@ -211,6 +235,7 @@ RequestResult locomotion_set_posture(const RequestContext *request, const Postur
 {
     LocoCode code = request_check(request);
     if (code!=LOCO_OK) return reply(request,code);
+    if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
     int recover = can_recover_posture();
     RequestResult r;
     if (status.state==STATE_DISABLED) {
@@ -281,6 +306,7 @@ RequestResult locomotion_prepare(const RequestContext *request)
     if (!r.accepted) return r;
     captured = q_s; destination = q_g; captured_valid = 1;
     memset(&posture,0,sizeof(posture));
+    trial_has_pose=0;trial.paused=trial.busy=false;trial.phase=SUPPORT_IDLE;
     attitude_correction_initialize(&attitude,request->now_us);
     step = PREP_ENABLE; waiting_output = 0;
     status.prepared = status.floor_confirmed = false; status.state = STATE_PREPARING;
@@ -328,6 +354,9 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
     posture_controller_hold(&posture);
     attitude_correction_hold(&attitude,request->now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
+    trial_output_pending=trial_checking=trial_has_pose=0;trial_action=trial_check_action=TRIAL_NONE;
+    if (trial.busy || trial.paused) trial.result=OP_INTERRUPTED;
+    trial.busy=trial.paused=false;trial.phase=SUPPORT_IDLE;
     step = PREP_IDLE; waiting_output = 0; disable_requested = 1;
     status.prepared = status.floor_confirmed = false; status.state = STATE_DISABLING_PWM;
     status.planned_posture_valid = false;
@@ -360,6 +389,7 @@ RequestResult locomotion_stop(const RequestContext *request)
     LocoCode code = request_check(request);
     if (code!=LOCO_OK) return reply(request,code);
     if (!status.floor_confirmed) return reply(request,LOCO_NOT_ON_FLOOR);
+    if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
     if (status.state!=STATE_STANDING) return reply(request,LOCO_NOT_ALLOWED);
     begin(CMD_STOP,request,STAGE_FINISHED); finish(CMD_STOP,OP_COMPLETED,LOCO_ALREADY_STOPPED);
     return reply(request,LOCO_ALREADY_STOPPED,1);
@@ -367,8 +397,9 @@ RequestResult locomotion_stop(const RequestContext *request)
 
 void locomotion_notify_control_loss(uint64_t now_us)
 {
+    if (trial.busy && trial.paused) control_loss_pending=1;
     if (initialized && status.state==STATE_PREPARING) fault(LOCO_CONTROL_LINK_LOST,now_us);
-    else if (initialized && status.state==STATE_STANDING
+    else if (initialized && grounded_state()
              && (config->attitude.enabled || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))
         control_loss_pending = 1; //First account for any batch already applied by ServoOutput.
 }
@@ -382,6 +413,175 @@ static void issue(OutputAction action, const JointAngles *targets, uint64_t now_
     waiting_output = 1; awaited_sequence = sequence; sent_at_us = now_us;
 }
 
+//Enable trial requests only in the dedicated application; normal Start stays unchanged.
+LocoCode locomotion_trial_initialize(const SupportStepTiming *timing)
+{
+    if (!initialized || !configured) return LOCO_NOT_INITIALIZED;
+    if (trial.enabled || !timing || !isfinite(timing->minimum_motion_s) || timing->minimum_motion_s<=0
+        || !isfinite(timing->shift_hold_s) || timing->shift_hold_s<0
+        || !isfinite(timing->raised_hold_s) || timing->raised_hold_s<0
+        || timing->preview_intervals<2 || timing->preview_intervals>200
+        || !support_step_settings_valid(&config->support)) return LOCO_INVALID_ARGUMENT;
+    trial_timing=*timing;trial.enabled=true;trial.settings=config->support;trial.all_feet_down=true;
+    trial.last_result=reply(NULL,LOCO_OK,1);return LOCO_OK;
+}
+
+RequestResult locomotion_trial_set_settings(const RequestContext *request, const SupportShiftSettings *settings,
+    const SupportStepTiming *timing)
+{
+    LocoCode code=request_check(request);
+    if (code!=LOCO_OK) return reply(request,code);
+    if (!trial.enabled) return reply(request,LOCO_STAGE_UNAVAILABLE);
+    if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    if (!support_step_settings_valid(settings) || !timing || !isfinite(timing->minimum_motion_s)
+        || timing->minimum_motion_s<=0 || !isfinite(timing->shift_hold_s) || timing->shift_hold_s<0
+        || !isfinite(timing->raised_hold_s) || timing->raised_hold_s<0
+        || timing->preview_intervals<2 || timing->preview_intervals>200) return reply(request,LOCO_INVALID_ARGUMENT);
+    trial.settings=*settings;trial_timing=*timing;return reply(request,LOCO_OK,1);
+}
+
+static LocoCode trial_ready(const RequestContext *request, int recover)
+{
+    LocoCode code=request_check(request);
+    if (code!=LOCO_OK) return code;
+    if (!trial.enabled) return LOCO_STAGE_UNAVAILABLE;
+    if (!status.floor_confirmed || !status.prepared) return LOCO_NOT_ON_FLOOR;
+    if (!status.planned_posture_valid || !all_channels(CHANNEL_ENABLED)
+        || output_cache.progress==OUTPUT_FAILED || output_cache.progress==OUTPUT_CANCELLED) return LOCO_PWM_NOT_READY;
+    if (!config->attitude.enabled) return LOCO_INVALID_CONFIGURATION;
+    ImuProblemDetails details;
+    const uint32_t *epoch=(!recover && attitude.epoch_known) ? &attitude.reference_epoch : NULL;
+    return attitude_correction_check(&config->attitude,&imu_cache,request->now_us,epoch,&details);
+}
+
+static RequestResult trial_queue(const RequestContext *request, TrialAction action)
+{
+    trial_request=*request;trial.request_id=request->request_id;trial_action=action;
+    trial.busy=true;trial.result=OP_IN_PROGRESS;trial.phase=SUPPORT_CHECKING;
+    trial.checked_samples=trial.total_samples=0;trial.planned_duration_s=trial.preview_min_joint_headroom_rad=0;
+    memset(trial.automatic_shift_W_m,0,sizeof(trial.automatic_shift_W_m));
+    memcpy(trial.target_body_xy_W_m,posture.body_xy_W_m,sizeof(trial.target_body_xy_W_m));
+    trial.last_result=reply(request,LOCO_OK,1);return trial.last_result;
+}
+
+//Queue an attempt; the update loop checks it before changing the planned pose.
+RequestResult locomotion_trial_begin(const RequestContext *request, LegId leg, SupportStepMode mode, bool execute)
+{
+    LocoCode code=trial_ready(request,0);
+    if (code!=LOCO_OK) return reply(request,code);
+    if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    if (status.state!=STATE_STANDING || posture.active || posture_goal_pending) return reply(request,LOCO_NOT_ALLOWED);
+    if (leg<LEG_FL || leg>LEG_RR || mode<SUPPORT_SHIFT_ONLY || mode>SUPPORT_SMALL_STEP) return reply(request,LOCO_INVALID_ARGUMENT);
+    trial.leg=leg;trial.mode=mode;trial.preview_only=!execute;
+    return trial_queue(request,execute ? TRIAL_RUN : TRIAL_PREVIEW);
+}
+
+RequestResult locomotion_trial_stop(const RequestContext *request)
+{
+    LocoCode code=trial_ready(request,0);
+    if (code!=LOCO_OK) return reply(request,code);
+    if (trial.paused) return reply(request,LOCO_BLOCKING_FAULT);
+    if (!trial.busy) return reply(request,LOCO_ALREADY_STOPPED,1);
+    return trial_queue(request,TRIAL_STOP);
+}
+
+//Fresh explicit landing after a fault; no old trajectory is resumed.
+RequestResult locomotion_trial_recover_land(const RequestContext *request)
+{
+    LocoCode code=trial_ready(request,1);
+    if (code!=LOCO_OK) return reply(request,code);
+    if (!trial.paused || trial.busy || status.state!=STATE_FAULT_HOLD) return reply(request,LOCO_NOT_ALLOWED);
+    return trial_queue(request,TRIAL_RECOVER);
+}
+
+static void trial_finish(RequestResult result, int complete)
+{
+    result.request_id=trial.request_id;trial.last_result=result;
+    trial.busy=false;trial.result=complete ? OP_COMPLETED : OP_FAILED;
+    trial.phase=trial.paused ? SUPPORT_PAUSED : SUPPORT_COMPLETE;
+    trial_checking=0;trial_action=trial_check_action=TRIAL_NONE;
+}
+
+static void trial_capture_pose(void)
+{
+    memcpy(trial_pose.body_xy_W_m,posture.body_xy_W_m,sizeof(trial_pose.body_xy_W_m));
+    memcpy(trial_pose.foot_bottom_W_m,posture.foot_bottom_W_m,sizeof(trial_pose.foot_bottom_W_m));
+    if (!trial_has_pose) { trial_pose.support_mask=15;trial_pose.phase=SUPPORT_IDLE; }
+    trial_has_pose=1;
+}
+
+//One preview sample per call; feedback, IMU and heartbeat run between samples.
+static void trial_service(uint64_t now_us)
+{
+    if (trial_action!=TRIAL_NONE) {
+        TrialAction action=trial_action;trial_action=TRIAL_NONE;trial_checking=0;
+        trial_capture_pose();
+        RequestResult r=reply(&trial_request,LOCO_OK,1);
+        if (action==TRIAL_STOP && trial_pose.support_mask==15) {
+            if (status.state==STATE_SUPPORT_TEST) status.state=STATE_STANDING;
+            trial_finish(r,1);return;
+        }
+        if (action==TRIAL_RECOVER) {
+            //A new landing keeps the currently held reference, never an old attempt's pose.
+            trial_motion.reference=posture.current;trial_motion.settings=trial.settings;
+            trial_motion.leg=trial.leg;trial_motion.heading_rad=posture.heading_rad;
+        }
+        if (action==TRIAL_STOP || action==TRIAL_RECOVER)
+            support_step_land(&trial_motion,&trial_timing,&trial_pose,&trial_checked);
+        else r=support_step_begin(config,&trial.settings,&trial_timing,trial.leg,trial.mode,
+            &posture.current,posture.body_xy_W_m,posture.heading_rad,posture.foot_bottom_W_m,
+            attitude.correction,&trial_checked);
+        if (!r.accepted) { trial_finish(r,0);return; }
+        trial.reference=trial_checked.reference;
+        memcpy(trial.automatic_shift_W_m,trial_checked.shift.automatic_shift_W_m,sizeof(trial.automatic_shift_W_m));
+        memcpy(trial.target_body_xy_W_m,trial_checked.shift.body_target_W_m,sizeof(trial.target_body_xy_W_m));
+        support_step_preview_begin(&trial_timing,attitude.correction,&trial_preview);
+        trial.checked_samples=0;trial.total_samples=trial_preview.total;
+        trial.preview_min_joint_headroom_rad=0;trial_checking=1;trial_check_action=action;
+    }
+    if (!trial_checking) return;
+    bool done=false;
+    RequestResult r=support_step_preview_next(config,&trial_checked,&trial_preview,&done);
+    trial.checked_samples=trial_preview.index;
+    trial.preview_min_joint_headroom_rad=isfinite(trial_preview.min_headroom_rad) ? trial_preview.min_headroom_rad : 0;
+    if (!r.accepted) {
+        //A rejected landing must not restart the interrupted movement.
+        if (trial_check_action==TRIAL_STOP) fault(r.code,now_us,r.leg,r.joint);
+        trial_finish(r,0);return;
+    }
+    if (!done) return;
+    trial.planned_duration_s=support_step_duration(&trial_checked);trial_checking=0;
+    if (trial_check_action==TRIAL_PREVIEW) { trial_finish(r,1);return; }
+    RequestContext current={trial.request_id,now_us};
+    LocoCode code=trial_ready(&current,trial_check_action==TRIAL_RECOVER);
+    if (code!=LOCO_OK) { trial_finish(reply(&current,code),0);return; }
+    if (trial_check_action==TRIAL_RECOVER) {
+        for (int c=0;c<LOCO_CODE_COUNT;c++) if (status.problem[c].severity==SEVERITY_FAULT)
+            memset(&status.problem[c],0,sizeof(ProblemStatus));
+        attitude.reference_epoch=imu_cache.reference_epoch;attitude.epoch_known=1;
+        attitude_correction_hold(&attitude,now_us);trial.paused=false;
+    }
+    trial_motion=trial_checked;trial_motion.elapsed_s=0;trial_check_action=TRIAL_NONE;
+    posture.updated_at_us=last_target_us=now_us;
+    status.state=STATE_SUPPORT_TEST;trial.phase=SUPPORT_SHIFT;
+}
+
+void locomotion_trial_get_status(SupportTrialStatus *out)
+{
+    if (!out) return;
+    *out=trial;out->timing=trial_timing;
+    if (!posture.valid) return;
+    out->body_origin_W_m[0]=posture.body_xy_W_m[0];out->body_origin_W_m[1]=posture.body_xy_W_m[1];
+    out->body_origin_W_m[2]=posture.current.height_m;
+    memcpy(out->foot_bottom_W_m,posture.foot_bottom_W_m,sizeof(out->foot_bottom_W_m));
+    out->all_feet_down=!trial_has_pose || trial_pose.support_mask==15;
+    double R_WB[3][3],psi=posture.heading_rad,theta=status.planned_posture.pitch_rad,phi=status.planned_posture.roll_rad;
+    if (body_rotation_matrix(psi,theta,phi,R_WB)==KINEMATICS_OK
+        && support_com(config,out->body_origin_W_m,R_WB,out->estimated_com_W_m)==LOCO_OK)
+        support_margin(out->foot_bottom_W_m,trial_has_pose ? trial_pose.support_mask : 15,
+            out->estimated_com_W_m,&out->predicted_margin_m);
+}
+
 //Slow the entire reference/correction step, then validate one complete joint batch.
 static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
 {
@@ -391,14 +591,31 @@ static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
     for (int n=0; n<12; n++,scale*=0.5) {
         posture_candidate=posture; attitude_candidate=attitude;
         JointAngles q;
-        r=posture_controller_sample(&posture_candidate,config,now_us,scale,&q);
+        if (status.state==STATE_SUPPORT_TEST) {
+            trial_candidate=trial_motion;
+            if (!trial_checking && trial_action==TRIAL_NONE)
+                trial_candidate.elapsed_s=fmin(support_step_duration(&trial_candidate),trial_motion.elapsed_s+dt*scale);
+            support_step_sample(&trial_candidate,trial_candidate.elapsed_s,&trial_pose_candidate);
+            posture_candidate.current=trial_candidate.reference;posture_candidate.updated_at_us=now_us;
+            memcpy(posture_candidate.body_xy_W_m,trial_pose_candidate.body_xy_W_m,sizeof(posture_candidate.body_xy_W_m));
+            memcpy(posture_candidate.foot_bottom_W_m,trial_pose_candidate.foot_bottom_W_m,sizeof(posture_candidate.foot_bottom_W_m));
+            r=standing_calculate_targets_at_pose(config,&posture_candidate.current,posture_candidate.body_xy_W_m,
+                posture_candidate.heading_rad,posture_candidate.foot_bottom_W_m,&q);
+            if (r.accepted) posture_candidate.targets=q;
+        } else r=posture_controller_sample(&posture_candidate,config,now_us,scale,&q);
         if (r.code==LOCO_RATE_LIMIT) continue;
         if (!r.accepted) return r;
         corrected_candidate=posture_candidate.current;
         if (config->attitude.enabled) {
             attitude_correction_update(&attitude_candidate,&config->attitude,&posture_candidate.current,
                 posture_candidate.velocity,&imu_cache,now_us,scale,&corrected_candidate);
-            r=standing_calculate_targets_at_feet(config,&corrected_candidate,posture.foot_bottom_W_m,&q);
+        }
+        if (status.state==STATE_SUPPORT_TEST) {
+            r=support_step_check(config,&trial_candidate,&trial_pose_candidate,&corrected_candidate,&q,NULL,NULL);
+            if (!r.accepted) return r;
+        } else if (config->attitude.enabled) {
+            r=standing_calculate_targets_at_pose(config,&corrected_candidate,posture_candidate.body_xy_W_m,
+                posture_candidate.heading_rad,posture_candidate.foot_bottom_W_m,&q);
             if (!r.accepted) return r;
         }
         int rate_ok=1;
@@ -427,26 +644,35 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
     int bad_gap = configured && primed && (now_us<last_update_us || now_us-last_update_us>config->max_update_gap_us);
     last_update_us = now_us; primed = 1;
     status.timestamp_us = now_us; status.update_seq++;
+    for (int l=0;l<LEG_COUNT;l++) status.leg[l].lift_off=status.leg[l].touchdown=false;
     //An applied batch remains our reference even if loss/timing now interrupts the curve.
     if (posture_output_pending && output_cache.instruction_seq==awaited_sequence
         && output_cache.progress==OUTPUT_COMPLETED && all_channels(CHANNEL_ENABLED)) {
         posture = posture_candidate; attitude=attitude_candidate; posture_output_pending = waiting_output = 0;
         status.planned_posture = corrected_candidate; status.planned_posture_valid = true;
+        if (trial_output_pending) {
+            trial_motion=trial_candidate;trial_pose=trial_pose_candidate;trial_has_pose=1;trial_output_pending=0;
+            if (!trial_checking && trial_action==TRIAL_NONE) trial.phase=trial_pose.phase;
+            if (trial_pose.phase==SUPPORT_COMPLETE && !trial_checking && trial_action==TRIAL_NONE
+                && !control_loss_pending && !bad_gap) {
+                status.state=STATE_STANDING;trial_finish(reply(&trial_request,LOCO_OK,1),1);
+            }
+        }
         if (!posture.active && !posture_goal_pending && !control_loss_pending && !bad_gap
             && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
             finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
     }
     refresh_flags(); update_feedback_warnings(now_us);
-    if ((status.state==STATE_WAITING_FOR_FLOOR || status.state==STATE_STANDING
+    if ((status.state==STATE_WAITING_FOR_FLOOR || grounded_state()
          || (status.state==STATE_FAULT_HOLD && status.floor_confirmed && status.planned_posture_valid))
         && (!all_channels(CHANNEL_ENABLED) || output_cache.progress==OUTPUT_FAILED))
         fault(LOCO_OUTPUT_ERROR,now_us,output_cache.result.leg,output_cache.result.joint);
     if (configured && bad_gap && (status.state==STATE_PREPARING
-        || (status.state==STATE_STANDING && (config->attitude.enabled
+        || (grounded_state() && (config->attitude.enabled
             || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))))
         fault(LOCO_TIMING_ERROR,now_us);
     if (control_loss_pending) fault(LOCO_CONTROL_LINK_LOST,now_us);
-    if (configured && config->attitude.enabled && status.state==STATE_STANDING && status.floor_confirmed) {
+    if (configured && config->attitude.enabled && grounded_state() && status.floor_confirmed) {
         ImuProblemDetails details;
         const uint32_t *epoch=attitude.epoch_known ? &attitude.reference_epoch : NULL;
         LocoCode code=attitude_correction_check(&config->attitude,&imu_cache,now_us,epoch,&details);
@@ -487,7 +713,9 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
             return;
         }
     }
-    if (status.state==STATE_STANDING && status.floor_confirmed) {
+    if (trial.enabled && (grounded_state() || (status.state==STATE_FAULT_HOLD && trial.paused)))
+        trial_service(now_us);
+    if (grounded_state() && status.floor_confirmed) {
         if (posture_goal_pending) {
             RequestResult r = posture_controller_set_target(&posture,config,&status.requested_posture,now_us);
             if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
@@ -496,11 +724,17 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
             if (!posture.active) finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
             refresh_flags(); return;
         }
-        if ((!posture.active && !config->attitude.enabled) || now_us-last_target_us<config->control_period_us) return;
+        if ((!posture.active && !config->attitude.enabled && status.state!=STATE_SUPPORT_TEST)
+            || now_us-last_target_us<config->control_period_us) return;
         JointAngles q;
         RequestResult r = grounded_candidate(now_us,&q);
-        if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
+        if (!r.accepted) {
+            fault(r.code,now_us,r.leg,r.joint);
+            if (trial.paused) { trial.last_result=r;trial.last_result.request_id=trial.request_id; }
+            return;
+        }
         issue(OUTPUT_SET_TARGETS,&q,now_us,out_instruction);
+        trial_output_pending=status.state==STATE_SUPPORT_TEST;
         posture_output_pending = 1; last_target_us = now_us;
         return;
     }
