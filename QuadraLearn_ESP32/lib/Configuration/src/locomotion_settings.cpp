@@ -20,11 +20,11 @@ static const double MAX_JOINT_SPEED_DEG_S = 25.0;
 //Even a short movement takes at least this long [s].
 static const double PREPARATION_MIN_DURATION_S = 3.0;
 //Maximum grounded height-change speed [m/s].
-static const double POSTURE_HEIGHT_SPEED_M_S = 0.010;
+static const double POSTURE_HEIGHT_SPEED_M_S = 0.015;
 //Maximum grounded roll/pitch speed [degrees/s].
-static const double POSTURE_ANGLE_SPEED_DEG_S = 5.0;
+static const double POSTURE_ANGLE_SPEED_DEG_S = 10.0;
 //Minimum nonzero grounded posture transition [s]; rate limits can extend it.
-static const double POSTURE_MIN_DURATION_S = 2.0;
+static const double POSTURE_MIN_DURATION_S = 1.0;
 //Initial feedback may be at most this old; later feedback is warning-only.
 static const uint64_t INITIAL_FEEDBACK_MAX_AGE_US = 250000;
 //New targets at most every 20 ms; a longer-than-100-ms control gap interrupts preparation.
