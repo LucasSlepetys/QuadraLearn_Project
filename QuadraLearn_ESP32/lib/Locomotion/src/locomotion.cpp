@@ -1,12 +1,13 @@
 /*
- * Normal preparation coordinator: capture, hold, move to stand, confirm floor.
+ * Normal posture coordinator: prepare, confirm floor and adjust planted-foot posture.
  * Receives sensor/output snapshots; publishes instructions, never writes hardware.
  * Feedback after capture warns only. Faults hold; only explicit Disable turns PWM off.
- * Walking, IMU correction and grounded posture changes are intentionally deferred.
+ * Walking and IMU correction are intentionally deferred.
  */
 #include "locomotion.h"
 #include "locomotion_settings.h"
 #include "internal/standing_posture.h"
+#include "internal/posture_controller.h"
 #include <math.h>
 #include <string.h>
 
@@ -17,6 +18,8 @@ static JointFeedbackSnapshot feedback_cache;
 static ServoOutputReport output_cache;
 static JointAngles captured, destination;
 static StandingTransition transition;
+static PostureController posture, posture_candidate;
+static int posture_goal_pending, posture_output_pending, control_loss_pending;
 static PrepareStep step;
 static int initialized, configured, primed, captured_valid, waiting_output, disable_requested;
 static uint32_t sequence, awaited_sequence;
@@ -69,6 +72,8 @@ static void refresh_flags(void)
     status.readiness_reason[LOCO_NOT_ON_FLOOR] = !status.floor_confirmed;
     status.readiness_reason[LOCO_PWM_NOT_READY] = status.pwm_state!=PWM_ENABLED;
     status.readiness_reason[LOCO_BLOCKING_FAULT] = status.state==STATE_FAULT_HOLD;
+    status.readiness_reason[LOCO_POSTURE_BUSY] = status.floor_confirmed
+        && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;
     for (int l=0; l<LEG_COUNT; l++) {
         status.leg[l].valid = status.floor_confirmed;
         status.leg[l].phase = PHASE_STANCE;
@@ -91,6 +96,11 @@ static void fault(LocoCode code, uint64_t now_us, int leg=-1, int joint=-1)
         finish(CMD_PREPARE,OP_FAILED,code);
     if (status.command[CMD_DISABLE_PWM].latest.result==OP_IN_PROGRESS)
         finish(CMD_DISABLE_PWM,OP_FAILED,code);
+    if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+        finish(CMD_SET_POSTURE,OP_FAILED,code);
+    posture_controller_hold(&posture);
+    posture_goal_pending = posture_output_pending = control_loss_pending = 0;
+    if (code==LOCO_OUTPUT_ERROR) status.planned_posture_valid = false;
     status.state = STATE_FAULT_HOLD;
     step = PREP_IDLE; waiting_output = disable_requested = 0;
     refresh_flags();
@@ -110,7 +120,9 @@ static void update_feedback_warnings(uint64_t now_us)
         if (code==LOCO_OK) continue;
         ProblemStatus *p = &status.problem[code];
         p->active = true; p->severity = SEVERITY_WARNING;
-        p->response = status.state==STATE_PREPARING ? RESPONSE_CONTINUING : RESPONSE_HOLDING_TARGETS;
+        p->response = status.state==STATE_PREPARING
+            || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+            ? RESPONSE_CONTINUING : RESPONSE_HOLDING_TARGETS;
         p->affected_leg[l] = p->affected_joint[l][j] = true;
     }
 }
@@ -134,8 +146,11 @@ LocoCode locomotion_initialize(const LocomotionConfig *settings, uint32_t boot_i
         && config->servos->pwm_calibration_frequency_hz==50
         && config->control_period_us>0 && config->max_update_gap_us>=config->control_period_us
         && config->initial_feedback_max_age_us>0
-        && isfinite(config->preparation_max_joint_speed_rad_s) && config->preparation_max_joint_speed_rad_s>0
-        && isfinite(config->preparation_min_duration_s) && config->preparation_min_duration_s>0;
+        && isfinite(config->max_joint_speed_rad_s) && config->max_joint_speed_rad_s>0
+        && isfinite(config->preparation_min_duration_s) && config->preparation_min_duration_s>0
+        && isfinite(config->posture_height_speed_m_s) && config->posture_height_speed_m_s>0
+        && isfinite(config->posture_angle_speed_rad_s) && config->posture_angle_speed_rad_s>0
+        && isfinite(config->posture_min_duration_s) && config->posture_min_duration_s>0;
     if (configured) {
         status.requested_posture = config->initial_posture;
         for (int l=0; l<LEG_COUNT; l++) {
@@ -147,19 +162,51 @@ LocoCode locomotion_initialize(const LocomotionConfig *settings, uint32_t boot_i
     return configured ? LOCO_OK : LOCO_INVALID_CONFIGURATION;
 }
 
-RequestResult locomotion_set_posture(const RequestContext *request, const PostureCommand *posture)
+//A fresh posture may recover a grounded link-only hold, never another active fault.
+static int can_recover_posture(void)
+{
+    if (status.state!=STATE_FAULT_HOLD || !status.floor_confirmed || !status.prepared
+        || !status.planned_posture_valid || !status.problem[LOCO_CONTROL_LINK_LOST].active) return 0;
+    for (int c=0; c<LOCO_CODE_COUNT; c++)
+        if (c!=LOCO_CONTROL_LINK_LOST && status.problem[c].active && status.problem[c].severity==SEVERITY_FAULT) return 0;
+    return all_channels(CHANNEL_ENABLED) && output_cache.progress!=OUTPUT_FAILED
+        && output_cache.progress!=OUTPUT_CANCELLED;
+}
+
+RequestResult locomotion_set_posture(const RequestContext *request, const PostureCommand *goal)
 {
     LocoCode code = request_check(request);
     if (code!=LOCO_OK) return reply(request,code);
-    if (status.state!=STATE_DISABLED)
-        return reply(request,status.state==STATE_STANDING ? LOCO_STAGE_UNAVAILABLE : LOCO_NOT_ALLOWED);
-    JointAngles candidate;
-    RequestResult r = standing_calculate_targets(config,posture,&candidate);
+    int recover = can_recover_posture();
+    RequestResult r;
+    if (status.state==STATE_DISABLED) {
+        JointAngles q;
+        r = standing_calculate_targets(config,goal,&q);
+    } else {
+        if ((!recover && status.state!=STATE_STANDING) || status.start_active
+            || !status.floor_confirmed || !status.prepared) return reply(request,LOCO_NOT_ALLOWED);
+        if (!status.planned_posture_valid || !all_channels(CHANNEL_ENABLED)
+            || output_cache.progress==OUTPUT_FAILED || output_cache.progress==OUTPUT_CANCELLED)
+            return reply(request,LOCO_PWM_NOT_READY);
+        PostureController checked = posture;
+        r = posture_controller_set_target(&checked,config,goal,request->now_us);
+    }
     r.request_id = request->request_id;
     if (!r.accepted) return r;
-    status.requested_posture = *posture;
-    begin(CMD_SET_POSTURE,request,STAGE_STORED);
-    finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
+    if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+        finish(CMD_SET_POSTURE,OP_SUPERSEDED,LOCO_OK);
+    status.requested_posture = *goal;
+    if (status.state==STATE_DISABLED) {
+        begin(CMD_SET_POSTURE,request,STAGE_STORED);
+        finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
+    } else {
+        if (recover) memset(&status.problem[LOCO_CONTROL_LINK_LOST],0,sizeof(ProblemStatus));
+        status.state = STATE_STANDING;
+        begin(CMD_SET_POSTURE,request,STAGE_ADJUSTING_POSTURE);
+        //Replan after any earlier batch is acknowledged, from its actual planned reference.
+        posture_goal_pending = 1;
+    }
+    refresh_flags();
     return r;
 }
 
@@ -189,6 +236,7 @@ RequestResult locomotion_prepare(const RequestContext *request)
     captured = q_s; destination = q_g; captured_valid = 1;
     step = PREP_ENABLE; waiting_output = 0;
     status.prepared = status.floor_confirmed = false; status.state = STATE_PREPARING;
+    status.planned_posture_valid = false;
     begin(CMD_PREPARE,request,STAGE_INITIAL_HOLD);
     refresh_flags();
     return r;
@@ -200,6 +248,9 @@ RequestResult locomotion_confirm_on_floor(const RequestContext *request)
     if (code!=LOCO_OK) return reply(request,code);
     if (status.state!=STATE_WAITING_FOR_FLOOR || !status.prepared || status.pwm_state!=PWM_ENABLED)
         return reply(request,LOCO_NOT_ALLOWED);
+    RequestResult r = posture_controller_initialize(&posture,config,&status.requested_posture,request->now_us);
+    r.request_id = request->request_id;
+    if (!r.accepted) return r;
     status.floor_confirmed = true; status.state = STATE_STANDING;
     begin(CMD_CONFIRM_ON_FLOOR,request,STAGE_FINISHED);
     finish(CMD_CONFIRM_ON_FLOOR,OP_COMPLETED,LOCO_OK);
@@ -217,8 +268,13 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
     if (status.state==STATE_DISABLING_PWM) return reply(request,LOCO_NOT_ALLOWED);
     if (status.command[CMD_PREPARE].latest.result==OP_IN_PROGRESS)
         finish(CMD_PREPARE,OP_INTERRUPTED,LOCO_OK);
+    if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+        finish(CMD_SET_POSTURE,OP_INTERRUPTED,LOCO_OK);
+    posture_controller_hold(&posture);
+    posture_goal_pending = posture_output_pending = control_loss_pending = 0;
     step = PREP_IDLE; waiting_output = 0; disable_requested = 1;
     status.prepared = status.floor_confirmed = false; status.state = STATE_DISABLING_PWM;
+    status.planned_posture_valid = false;
     begin(CMD_DISABLE_PWM,request,STAGE_DISABLING_PWM);
     refresh_flags();
     return reply(request,LOCO_OK,1);
@@ -256,6 +312,9 @@ RequestResult locomotion_stop(const RequestContext *request)
 void locomotion_notify_control_loss(uint64_t now_us)
 {
     if (initialized && status.state==STATE_PREPARING) fault(LOCO_CONTROL_LINK_LOST,now_us);
+    else if (initialized && status.state==STATE_STANDING
+             && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+        control_loss_pending = 1; //First account for any batch already applied by ServoOutput.
 }
 
 static void issue(OutputAction action, const JointAngles *targets, uint64_t now_us,
@@ -280,11 +339,23 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
     int bad_gap = configured && primed && (now_us<last_update_us || now_us-last_update_us>config->max_update_gap_us);
     last_update_us = now_us; primed = 1;
     status.timestamp_us = now_us; status.update_seq++;
+    //An applied batch remains our reference even if loss/timing now interrupts the curve.
+    if (posture_output_pending && output_cache.instruction_seq==awaited_sequence
+        && output_cache.progress==OUTPUT_COMPLETED && all_channels(CHANNEL_ENABLED)) {
+        posture = posture_candidate; posture_output_pending = waiting_output = 0;
+        status.planned_posture = posture.current; status.planned_posture_valid = true;
+        if (!posture.active && !posture_goal_pending && !control_loss_pending && !bad_gap)
+            finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
+    }
     refresh_flags(); update_feedback_warnings(now_us);
-    if ((status.state==STATE_WAITING_FOR_FLOOR || status.state==STATE_STANDING)
+    if ((status.state==STATE_WAITING_FOR_FLOOR || status.state==STATE_STANDING
+         || (status.state==STATE_FAULT_HOLD && status.floor_confirmed && status.planned_posture_valid))
         && (!all_channels(CHANNEL_ENABLED) || output_cache.progress==OUTPUT_FAILED))
         fault(LOCO_OUTPUT_ERROR,now_us,output_cache.result.leg,output_cache.result.joint);
-    if (configured && status.state==STATE_PREPARING && bad_gap) fault(LOCO_TIMING_ERROR,now_us);
+    if (configured && bad_gap && (status.state==STATE_PREPARING
+        || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)))
+        fault(LOCO_TIMING_ERROR,now_us);
+    if (control_loss_pending) fault(LOCO_CONTROL_LINK_LOST,now_us);
     if (disable_requested) {
         disable_requested = 0;
         issue(OUTPUT_DISABLE_PWM,NULL,now_us,out_instruction);
@@ -308,6 +379,7 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
             }
             if (step==PREP_WAIT_FINAL) {
                 step = PREP_IDLE; status.prepared = true; status.state = STATE_WAITING_FOR_FLOOR;
+                status.planned_posture = status.requested_posture; status.planned_posture_valid = true;
                 finish(CMD_PREPARE,OP_COMPLETED,LOCO_OK); refresh_flags(); return;
             }
         } else if (output_cache.instruction_seq==awaited_sequence
@@ -318,6 +390,23 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
                 fault(LOCO_OUTPUT_ERROR,now_us);
             return;
         }
+    }
+    if (status.state==STATE_STANDING && status.floor_confirmed) {
+        if (posture_goal_pending) {
+            RequestResult r = posture_controller_set_target(&posture,config,&status.requested_posture,now_us);
+            if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
+            posture_goal_pending = 0; last_target_us = now_us;
+            if (!posture.active) finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
+            refresh_flags(); return;
+        }
+        if (!posture.active || now_us-last_target_us<config->control_period_us) return;
+        posture_candidate = posture;
+        JointAngles q;
+        RequestResult r = posture_controller_update(&posture_candidate,config,now_us,&q);
+        if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
+        issue(OUTPUT_SET_TARGETS,&q,now_us,out_instruction);
+        posture_output_pending = 1; last_target_us = now_us;
+        return;
     }
     if (status.state!=STATE_PREPARING) return;
     if (step==PREP_ENABLE) {

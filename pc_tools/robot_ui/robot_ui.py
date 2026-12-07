@@ -1,6 +1,6 @@
-"""Normal robot controls: supported preparation, floor confirmation and explicit disable.
+"""Normal robot controls: preparation, grounded posture and explicit disable.
 Uses the production JSON contract that the Raspberry Pi will use later.
-Walking, grounded posture changes and IMU correction are not implemented yet.
+Walking and IMU correction are not implemented yet.
 """
 
 # & "C:\Users\lucas\miniconda3\envs\quadruped\python.exe" "C:\Users\lucas\Desktop\QuadraLearn Project\pc_tools\robot_ui\robot_ui.py"
@@ -63,15 +63,16 @@ class RobotApp:
         self.state_text = tk.StringVar(value="Upload env:robot; outputs start disabled.")
         self.progress_text = tk.StringVar(value="No preparation requested.")
         self.posture_text = tk.StringVar(value="Defaults will be read from the ESP32.")
+        self.planned_text = tk.StringVar(value="Planned posture unavailable before preparation.")
         self.link_text = tk.StringVar(value="Heartbeat timing will be read from the ESP32.")
         self.warning = tk.StringVar()
         self.error = tk.StringVar(value="No errors.")
         self.result = tk.StringVar()
-        root.title("QuadraLearn - normal robot preparation")
-        root.geometry("1000x720")
+        root.title("QuadraLearn - normal robot posture")
+        root.geometry("1000x780")
         outer = ttk.Frame(root, padding=14)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Robot preparation", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(outer, text="Robot preparation and posture", font=("Segoe UI", 18, "bold")).pack(anchor="w")
         ttk.Label(outer, text="Support the body with all feet clear → Prepare → place on the floor → On the floor.",
                   wraplength=950).pack(anchor="w", pady=6)
         connection = ttk.Frame(outer)
@@ -85,7 +86,7 @@ class RobotApp:
         self.connect_button.pack(side="left", padx=8)
         ttk.Label(connection, textvariable=self.connection_text).pack(side="left")
         ttk.Label(outer, textvariable=self.link_text).pack(anchor="w")
-        posture = ttk.LabelFrame(outer, text="Initial standing posture — apply before Prepare", padding=10)
+        posture = ttk.LabelFrame(outer, text="Standing posture — before Prepare or on the floor with Start off", padding=10)
         posture.pack(fill="x", pady=12)
         for label, variable in (("Body-origin height [mm]", self.height), ("Roll [°]", self.roll), ("Pitch [°]", self.pitch)):
             ttk.Label(posture, text=label).pack(side="left", padx=(0, 5))
@@ -93,6 +94,7 @@ class RobotApp:
         self.apply_button = ttk.Button(posture, text="Apply posture", command=self.apply_posture)
         self.apply_button.pack(side="left")
         ttk.Label(outer, textvariable=self.posture_text, wraplength=950).pack(anchor="w")
+        ttk.Label(outer, textvariable=self.planned_text, wraplength=950).pack(anchor="w", pady=4)
         ttk.Checkbutton(outer, text="I support the body and all feet are clear.",
                         variable=self.supported, command=self.refresh_controls).pack(anchor="w", pady=10)
         actions = ttk.Frame(outer)
@@ -117,7 +119,7 @@ class RobotApp:
             self.operations.insert("", "end", iid=command, values=(command, "--", "OP_NONE", "--"))
         self.operations.pack(fill="x", pady=8)
         ttk.Label(outer, textvariable=self.warning, foreground="#9b5700", wraplength=950).pack(anchor="w")
-        ttk.Label(outer, text="This version holds after floor confirmation. Walking and IMU correction come later.",
+        ttk.Label(outer, text="Grounded posture keeps planned feet fixed. Walking and IMU correction come later.",
                   wraplength=950).pack(anchor="w", pady=8)
         errors = ttk.LabelFrame(outer, text="Last error — retained until cleared", padding=8)
         errors.pack(fill="x")
@@ -169,7 +171,7 @@ class RobotApp:
         self.queued_action = None
         self.heartbeat_confirmed = False
         self.supported.set(False)
-        self.connection_text.set("Disconnected — preparation will not resume automatically.")
+        self.connection_text.set("Disconnected — movement will not resume automatically.")
         self.refresh_controls()
 
     def queue(self, command, params=None):
@@ -239,12 +241,18 @@ class RobotApp:
             self.last_status_received = time.monotonic()
             posture = s["requested_posture"]
             if not self.posture_loaded:
-                self.height.set(f"{posture['height_m']*1000:.6g}")
-                self.roll.set(f"{math.degrees(posture['roll_rad']):.6g}")
-                self.pitch.set(f"{math.degrees(posture['pitch_rad']):.6g}")
+                self.height.set(f"{posture['height_m']*1000:.12g}")
+                self.roll.set(f"{math.degrees(posture['roll_rad']):.12g}")
+                self.pitch.set(f"{math.degrees(posture['pitch_rad']):.12g}")
                 self.posture_loaded = True
-            self.posture_text.set(f"Stored: body height {posture['height_m']*1000:.2f} mm, "
+            self.posture_text.set(f"Requested: body height {posture['height_m']*1000:.2f} mm, "
                                   f"roll {math.degrees(posture['roll_rad']):.2f}°, pitch {math.degrees(posture['pitch_rad']):.2f}°.")
+            if s.get("planned_posture_valid"):
+                planned = s["planned_posture"]
+                self.planned_text.set(f"Planned (not measured): {planned['height_m']*1000:.2f} mm, "
+                                      f"roll {math.degrees(planned['roll_rad']):.2f}°, pitch {math.degrees(planned['pitch_rad']):.2f}°.")
+            else:
+                self.planned_text.set("Planned posture unavailable — not a measured IMU value.")
             self.state_text.set(f"{s['state']} | {s['pwm_state']} | floor confirmed: {s['floor_confirmed']}")
             for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
                 op = s.get("command", {}).get(command, {}).get("latest", {})
@@ -252,10 +260,14 @@ class RobotApp:
             if s["state"] == "STATE_WAITING_FOR_FLOOR":
                 self.progress_text.set("Preparation completed and holding. Check the physical pose, place on the floor, then click On the floor.")
             elif s["state"] == "STATE_FAULT_HOLD":
-                self.progress_text.set("Interrupted: holding last valid targets. Support the body → Disable PWM → fresh Prepare.")
+                self.progress_text.set("Link interrupted: holding. Apply a fresh valid posture to continue."
+                                       if self.link_only_hold(s) else
+                                       "Interrupted: holding last valid targets. Inspect the error; support → Disable PWM → fresh Prepare.")
             elif s["floor_confirmed"]:
                 self.supported.set(False)
-                self.progress_text.set("Floor placement recorded; keep holding. No walking or IMU correction yet.")
+                op = s.get("command", {}).get("set_posture", {}).get("latest", {})
+                self.progress_text.set(f"Grounded posture: {op.get('result', 'OP_NONE')} / {op.get('stage', '--')}. "
+                                       "Apply height / roll / pitch; Start remains off. No IMU correction yet.")
             else:
                 op = s.get("command", {}).get("prepare", {}).get("latest", {})
                 self.progress_text.set(f"Preparation: {op.get('result', 'OP_NONE')} / {op.get('stage', '--')}")
@@ -267,6 +279,13 @@ class RobotApp:
                     self.fault_seen = identity
                     self.error.set(f"{fault['code']} — see the current state and recovery instruction.")
 
+    @staticmethod
+    def link_only_hold(status):
+        faults = [p["code"] for p in status.get("problem", []) if p.get("severity") == "FAULT"]
+        return (status.get("state") == "STATE_FAULT_HOLD" and status.get("floor_confirmed")
+                and status.get("prepared") and status.get("planned_posture_valid")
+                and status.get("pwm_state") == "PWM_ENABLED" and faults == ["LOCO_CONTROL_LINK_LOST"])
+
     def refresh_controls(self):
         connected = self.link.connected
         self.connect_button["text"] = "Disconnect" if connected else "Connect"
@@ -276,7 +295,10 @@ class RobotApp:
         available = ready and self.queued_action is None
         state = self.status.get("state") if self.status else None
         off = self.status.get("pwm_state") == "PWM_DISABLED" if self.status else False
-        for button, allowed in ((self.apply_button, available and state == "STATE_DISABLED"),
+        grounded = bool(self.status and self.info and self.info.get("grounded_posture_available")
+                        and self.status.get("floor_confirmed") and not self.status.get("start_active")
+                        and (state == "STATE_STANDING" or self.link_only_hold(self.status)))
+        for button, allowed in ((self.apply_button, available and (state == "STATE_DISABLED" or grounded)),
                                 (self.prepare_button, available and state == "STATE_DISABLED" and off and self.supported.get()),
                                 (self.floor_button, available and state == "STATE_WAITING_FOR_FLOOR"),
                                 (self.read_button, connected and self.info is not None and self.queued_action is None),

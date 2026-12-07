@@ -1,5 +1,5 @@
 /*
- * Supported preparation maths; no UART, feedback reads or PWM writes.
+ * Standing target maths; no UART, feedback reads or PWM writes.
  * All foot bottoms share the planned ground plane, then shared transforms/IK find q.
  * A common quintic ramp moves all twelve joints from their own measured angles.
  * This is an airborne joint path, not a grounded fixed-contact posture change.
@@ -45,7 +45,17 @@ RequestResult standing_check_targets(const LocomotionConfig *config, const Joint
 RequestResult standing_calculate_targets(const LocomotionConfig *config,
                                          const PostureCommand *posture, JointAngles *out)
 {
-    if (!config || !config->geometry || !posture || !out) return result(LOCO_INVALID_ARGUMENT);
+    if (!config) return result(LOCO_INVALID_ARGUMENT);
+    double p_W[LEG_COUNT][3] = {};
+    for (int l=0; l<LEG_COUNT; l++) for (int k=0; k<2; k++) p_W[l][k] = config->nominal_foot_xy_m[l][k];
+    return standing_calculate_targets_at_feet(config,posture,p_W,out);
+}
+
+//Shared planted-foot calculation; callers own the fixed ground-frame foot bottoms.
+RequestResult standing_calculate_targets_at_feet(const LocomotionConfig *config,
+    const PostureCommand *posture, const double foot_bottom_W_m[LEG_COUNT][3], JointAngles *out)
+{
+    if (!config || !config->geometry || !posture || !foot_bottom_W_m || !out) return result(LOCO_INVALID_ARGUMENT);
     if (!isfinite(posture->height_m) || posture->height_m<=0
         || !isfinite(posture->roll_rad) || !isfinite(posture->pitch_rad)) return result(LOCO_INVALID_ARGUMENT);
     const double h = posture->height_m, phi = posture->roll_rad, theta = posture->pitch_rad;
@@ -54,7 +64,7 @@ RequestResult standing_calculate_targets(const LocomotionConfig *config,
     JointAngles q_g = {};
     for (int l=0; l<LEG_COUNT; l++) {
         const LegGeometry *g = &config->geometry->leg[l];
-        double p_W[3] = {config->nominal_foot_xy_m[l][0],config->nominal_foot_xy_m[l][1],0};
+        const double *p_W = foot_bottom_W_m[l];
         double c_W[3], c_B[3];
         double r_b = g->ball_radius_m;
         if (foot_bottom_to_center_world(p_W,r_b,c_W)!=KINEMATICS_OK
@@ -76,7 +86,7 @@ void standing_begin(const LocomotionConfig *config, const JointAngles *start,
         double q_s = start->q_rad[l][j], q_g = destination->q_rad[l][j];
         d = fmax(d,fabs(q_g-q_s));
     }
-    double v_q = config->preparation_max_joint_speed_rad_s;
+    double v_q = config->max_joint_speed_rad_s;
     double T_min = config->preparation_min_duration_s;
     double T = fmax(T_min,1.875*d/v_q);
     out->start = *start; out->destination = *destination;

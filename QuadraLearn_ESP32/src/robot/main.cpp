@@ -1,8 +1,8 @@
 /*
- * Normal robot application: services, production requests and supported preparation.
+ * Normal robot application: services, preparation and grounded posture requests.
  * One loop owns calls and time; Communication never advances the movement itself.
  * Only Locomotion instructions reach ServoOutput. Existing bench builds stay separate.
- * This stage ends at operator floor confirmation; no walking or IMU correction yet.
+ * Grounded posture keeps planned feet fixed; no walking or IMU correction yet.
  */
 #include <Arduino.h>
 #include "esp_timer.h"

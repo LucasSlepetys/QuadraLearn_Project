@@ -62,7 +62,8 @@ static cJSON *system_reply(uint32_t id, const char *command)
     if (same(command,"get_info")) {
         cJSON *info = cJSON_AddObjectToObject(o,"info");
         cJSON_AddStringToObject(info,"application","robot_preparation");
-        cJSON_AddStringToObject(info,"stage","preparation_and_floor_confirmation");
+        cJSON_AddStringToObject(info,"stage","preparation_and_grounded_posture");
+        cJSON_AddBoolToObject(info,"grounded_posture_available",1);
         cJSON_AddNumberToObject(info,"baud_rate",config->baud_rate);
         cJSON_AddNumberToObject(info,"heartbeat_interval_us",(double)config->heartbeat_interval_us);
         cJSON_AddNumberToObject(info,"heartbeat_timeout_us",(double)config->heartbeat_timeout_us);
@@ -102,7 +103,11 @@ static void dispatch(const char *line, uint64_t now_us)
     } else if (same(module,"locomotion")) {
         RequestContext request = {id,now_us}; RequestResult result = {};
         int include_status = 0;
-        if (same(command,"prepare") && cJSON_GetArraySize(params)==0 && !link.healthy) {
+        static LocomotionStatus state;
+        locomotion_get_status(&state);
+        int needs_link = (same(command,"prepare") && cJSON_GetArraySize(params)==0)
+            || (same(command,"set_posture") && state.floor_confirmed);
+        if (needs_link && !link.healthy) {
             result.request_id = id; result.code = LOCO_CONTROL_LINK_LOST; result.leg = LEG_NONE; result.joint = JOINT_NONE;
         } else error = locomotion_protocol_handle(command,params,&request,&result,&include_status);
         if (error) error_reply(1,id,module,error);

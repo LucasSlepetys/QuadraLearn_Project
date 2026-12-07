@@ -1,7 +1,7 @@
 /**
  * @file locomotion.h
  * @brief Public C-style locomotion interface: nine caller operations and application hooks.
- * Preparation/floor confirmation are implemented. Walking and grounded changes are deferred.
+ * Preparation and grounded posture changes are implemented. Walking/IMU correction are deferred.
  * Deferred calls return LOCO_STAGE_UNAVAILABLE; full future contracts remain below.
  * The application serializes all calls; this interface does not promise concurrent callers.
  * Input records are consumed/copied during calls. Configuration remains available for runtime.
@@ -73,7 +73,8 @@ void locomotion_update(
  * and during stopping. A newer valid target supersedes an adjustment smoothly.
  * Completion: command[CMD_SET_POSTURE] reports storage or planned adjustment
  * completion. That completion is not an IMU settling test; correction continues.
- * @note This stage stores posture only while disabled; grounded changes are deferred.
+ * @note Grounded changes use fixed planned feet and no IMU correction yet.
+ * A fresh valid request can recover a grounded link-only hold when outputs are healthy.
  */
 RequestResult locomotion_set_posture(
     const RequestContext *request,
@@ -137,7 +138,7 @@ RequestResult locomotion_prepare(
  * Unlock posture/gait settings and begin IMU correction when usable; keep Start off.
  * Missing IMU data does not reject placement: hold, report it and keep Start readiness
  * false until usable. Completion is recorded confirmation, not measured foot contact.
- * @note This stage records placement and holds; IMU correction/settings unlock come later.
+ * @note This stage unlocks grounded posture changes; IMU correction comes later.
  */
 RequestResult locomotion_confirm_on_floor(
     const RequestContext *request
@@ -203,9 +204,10 @@ void locomotion_get_status(
     LocomotionStatus *out_status
 );
 
-/** Application hook: interrupt unfinished preparation on heartbeat loss.
+/** Application hook: interrupt preparation or grounded adjustment on heartbeat loss.
  * Hold valid targets, report the fault and never resume automatically or disable PWM.
  * The application also cancels a still-pending output enable before servicing it.
+ * Grounded recovery uses a fresh set_posture; preparation still requires Disable/Prepare.
  */
 void locomotion_notify_control_loss(uint64_t now_us);
 

@@ -24,10 +24,10 @@ void imu_get_snapshot(ImuSnapshot *out) { memset(out,0,sizeof(*out)); }
 static int normal_id=1000;
 static uint64_t heartbeat_at;
 static LocomotionStatus normal_state(void) { LocomotionStatus s;locomotion_get_status(&s);return s; }
-static void enqueue(const char *module,const char *command)
+static void enqueue(const char *module,const char *command,const char *params="{}")
 {
-    char text[256];
-    snprintf(text,sizeof(text),"{\"version\":1,\"type\":\"request\",\"id\":%d,\"module\":\"%s\",\"command\":\"%s\",\"params\":{}}\n",normal_id++,module,command);
+    char text[512];
+    snprintf(text,sizeof(text),"{\"version\":1,\"type\":\"request\",\"id\":%d,\"module\":\"%s\",\"command\":\"%s\",\"params\":%s}\n",normal_id++,module,command,params);
     Serial.input+=text;
 }
 static void run_robot(uint64_t duration,int heartbeat=1)
@@ -71,6 +71,29 @@ int main(void)
     }
     enqueue("locomotion","confirm_on_floor");run_robot(20000);
     CHECK(normal_state().state==STATE_STANDING && !normal_state().ready_for_start);
+    //Exercise the same production JSON route used by the PC, with failed feedback.
+    enqueue("locomotion","set_posture","{\"height_m\":0.1658,\"roll_rad\":0,\"pitch_rad\":0}");
+    run_robot(100000);CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS);
+    for(int n=0;n<100 && normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;n++) run_robot(100000);
+    CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_COMPLETED);
+    CHECK(normal_state().planned_posture.height_m==0.1658);
+    PostureCommand goal={0.1658,0,0};
+    CHECK(standing_calculate_targets(&settings,&goal,&destination).accepted);
+    for(int n=0;n<12;n++) CHECK(fabs(bench_output().commanded[n/3][n%3].q_rad-destination.q_rad[n/3][n%3])<1e-10);
+    //Grounded link loss holds, reconnect alone holds, a fresh request resumes.
+    enqueue("locomotion","set_posture","{\"height_m\":0.1608,\"roll_rad\":0.06,\"pitch_rad\":0}");
+    run_robot(100000);run_robot(1700000,0);
+    CHECK(normal_state().state==STATE_FAULT_HOLD && normal_state().floor_confirmed);
+    CHECK(normal_state().last_fault.code==LOCO_CONTROL_LINK_LOST);
+    int grounded_writes=writes;
+    enqueue("system","heartbeat");run_robot(100000);
+    CHECK(writes==grounded_writes && normal_state().state==STATE_FAULT_HOLD);
+    enqueue("locomotion","set_posture","{\"height_m\":0.1608,\"roll_rad\":0,\"pitch_rad\":0}");
+    run_robot(100000);
+    CHECK(normal_state().state==STATE_STANDING && normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS);
+    for(int n=0;n<100 && normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;n++) run_robot(100000);
+    CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_COMPLETED);
+    for(int n=0;n<12;n++) CHECK(attached[n]);
     normal_disable();CHECK(clipped==0);
     voltage[1]=original_voltage;run_robot(120000);
     //A stalled application must cancel a LOW pending enable before servicing it.

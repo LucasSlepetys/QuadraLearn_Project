@@ -88,8 +88,8 @@ typedef enum {
     LOCO_RATE_LIMIT,            /**< A requested movement exceeds an allowed rate. */
     LOCO_OUTPUT_ERROR,          /**< The output service reported a failure. */
     LOCO_TIMING_ERROR,          /**< Movement timing cannot be progressed as required. */
-    LOCO_CONTROL_LINK_LOST,     /**< Remote preparation interrupted; explicit recovery required. */
-    LOCO_STAGE_UNAVAILABLE,     /**< This build stops at preparation/floor confirmation. */
+    LOCO_CONTROL_LINK_LOST,     /**< Remote movement interrupted; explicit recovery required. */
+    LOCO_STAGE_UNAVAILABLE,     /**< Walking/IMU correction are not implemented yet. */
     LOCO_CODE_COUNT            /**< Number of code slots; not a reported result. */
 } LocoCode;
 
@@ -278,6 +278,8 @@ typedef struct {
     bool ready_for_start;     /**< Logical conditions for a new Start are satisfied. */
     bool readiness_reason[LOCO_CODE_COUNT]; /**< All unmet Start conditions, indexed by code. */
     PostureCommand requested_posture; /**< Latest accepted base posture, not IMU readings. */
+    PostureCommand planned_posture; /**< Geometric posture of the last acknowledged target batch. */
+    bool planned_posture_valid; /**< False during preparation, after disable or output failure. */
     Gait gait;                /**< Latest accepted gait selection. */
     MotionCommand requested_motion; /**< Latest accepted forward/yaw pair. */
     MotionCommand applied_motion;   /**< Current planned pair after smoothing/start-stop handling. */

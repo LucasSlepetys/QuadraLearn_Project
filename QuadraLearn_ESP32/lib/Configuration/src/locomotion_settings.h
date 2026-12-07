@@ -17,8 +17,11 @@ typedef struct LocomotionConfig {
     uint64_t initial_feedback_max_age_us;
     uint64_t control_period_us;
     uint64_t max_update_gap_us;
-    double preparation_max_joint_speed_rad_s;
+    double max_joint_speed_rad_s; /**< Shared commanded cap for preparation and posture. */
     double preparation_min_duration_s;
+    double posture_height_speed_m_s;
+    double posture_angle_speed_rad_s;
+    double posture_min_duration_s;
 } LocomotionConfig;
 
 #ifdef __cplusplus

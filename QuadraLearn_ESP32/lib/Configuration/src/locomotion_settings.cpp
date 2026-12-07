@@ -1,7 +1,7 @@
 /*
- * One editable place for the supported preparation pose and movement settings.
+ * One editable place for supported preparation and grounded posture settings.
  * The footprint uses each measured hip origin; no CAD dimensions are copied.
- * This stage ends at floor confirmation. Walking and IMU correction come later.
+ * Walking and IMU correction come later.
  */
 #include "locomotion_settings.h"
 #include <string.h>
@@ -16,9 +16,15 @@ static const double INITIAL_BODY_HEIGHT_M = 0.1608;
 //Initial body attitude [degrees]; PC requests may replace this before preparation.
 static const double INITIAL_ROLL_DEG = 0.0, INITIAL_PITCH_DEG = 0.0;
 //Peak commanded joint speed [degrees/s]; the smooth ramp starts and ends at rest.
-static const double PREPARATION_MAX_SPEED_DEG_S = 25.0;
+static const double MAX_JOINT_SPEED_DEG_S = 25.0;
 //Even a short movement takes at least this long [s].
 static const double PREPARATION_MIN_DURATION_S = 3.0;
+//Maximum grounded height-change speed [m/s].
+static const double POSTURE_HEIGHT_SPEED_M_S = 0.010;
+//Maximum grounded roll/pitch speed [degrees/s].
+static const double POSTURE_ANGLE_SPEED_DEG_S = 5.0;
+//Minimum nonzero grounded posture transition [s]; rate limits can extend it.
+static const double POSTURE_MIN_DURATION_S = 2.0;
 //Initial feedback may be at most this old; later feedback is warning-only.
 static const uint64_t INITIAL_FEEDBACK_MAX_AGE_US = 250000;
 //New targets at most every 20 ms; a longer-than-100-ms control gap interrupts preparation.
@@ -40,6 +46,9 @@ void locomotion_settings_prepare(LocomotionConfig *out, const ServoConfiguration
     out->initial_feedback_max_age_us = INITIAL_FEEDBACK_MAX_AGE_US;
     out->control_period_us = CONTROL_PERIOD_US;
     out->max_update_gap_us = MAX_UPDATE_GAP_US;
-    out->preparation_max_joint_speed_rad_s = PREPARATION_MAX_SPEED_DEG_S*r;
+    out->max_joint_speed_rad_s = MAX_JOINT_SPEED_DEG_S*r;
     out->preparation_min_duration_s = PREPARATION_MIN_DURATION_S;
+    out->posture_height_speed_m_s = POSTURE_HEIGHT_SPEED_M_S;
+    out->posture_angle_speed_rad_s = POSTURE_ANGLE_SPEED_DEG_S*r;
+    out->posture_min_duration_s = POSTURE_MIN_DURATION_S;
 }

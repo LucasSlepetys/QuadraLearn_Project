@@ -126,7 +126,7 @@ static void math_case(void)
         for(int l=0;l<4;l++) for(int j=0;j<3;j++) {
             double a=sample.q_rad[l][j],s=start.q_rad[l][j],g=q.q_rad[l][j];
             CHECK(a>=std::fmin(s,g)-1e-12 && a<=std::fmax(s,g)+1e-12);
-            CHECK(std::fabs(a-previous.q_rad[l][j])<=config.preparation_max_joint_speed_rad_s*ramp.duration_s/1000.0+1e-6);
+            CHECK(std::fabs(a-previous.q_rad[l][j])<=config.max_joint_speed_rad_s*ramp.duration_s/1000.0+1e-6);
         }
         previous=sample;
     }
@@ -153,7 +153,9 @@ static void lifecycle_case(void)
     CHECK(state().state==STATE_STANDING && state().floor_confirmed);
     CHECK(!state().start_active && !state().ready_for_start);
     CHECK(state().leg[0].valid && !state().leg[0].touchdown);
-    CHECK(locomotion_set_posture(&r,&config.initial_posture).code==LOCO_STAGE_UNAVAILABLE);
+    CHECK(locomotion_set_posture(&r,&config.initial_posture).accepted);
+    tick(); //Already at this posture; no movement or extra output is required.
+    r=request();
     CHECK(locomotion_stop(&r).code==LOCO_ALREADY_STOPPED);
     int before=instructions;locomotion_notify_control_loss(now_us);tick();
     CHECK(state().state==STATE_STANDING && instructions==before);

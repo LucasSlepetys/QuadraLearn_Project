@@ -122,6 +122,11 @@ cJSON *locomotion_protocol_write_status(void)
     cJSON *posture = cJSON_AddObjectToObject(o,"requested_posture");
     number(posture,"height_m",s.requested_posture.height_m); number(posture,"roll_rad",s.requested_posture.roll_rad);
     number(posture,"pitch_rad",s.requested_posture.pitch_rad);
+    cJSON_AddBoolToObject(o,"planned_posture_valid",s.planned_posture_valid);
+    cJSON *planned = cJSON_AddObjectToObject(o,"planned_posture");
+    number(planned,"height_m",s.planned_posture.height_m);
+    number(planned,"roll_rad",s.planned_posture.roll_rad);
+    number(planned,"pitch_rad",s.planned_posture.pitch_rad);
     cJSON_AddStringToObject(o,"gait",s.gait==GAIT_TROT ? "trot" : "crawl");
     cJSON *requested = cJSON_AddObjectToObject(o,"requested_motion"), *applied = cJSON_AddObjectToObject(o,"applied_motion");
     number(requested,"forward_m_s",s.requested_motion.forward_m_s); number(requested,"yaw_rate_rad_s",s.requested_motion.yaw_rate_rad_s);

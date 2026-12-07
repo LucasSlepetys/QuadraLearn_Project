@@ -147,6 +147,35 @@ class UiTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.app.receive(changed)
 
+    def standing(self, fault=None):
+        message = copy.deepcopy(FIXTURE)
+        s = message["status"]
+        s.update(state="STATE_STANDING", floor_confirmed=True, prepared=True, start_active=False,
+                 pwm_state="PWM_ENABLED", planned_posture_valid=True, problem=[])
+        s["planned_posture"] = dict(height_m=0.162, roll_rad=.02, pitch_rad=0)
+        self.app.info["grounded_posture_available"] = True
+        if fault:
+            s["state"] = "STATE_FAULT_HOLD"
+            s["problem"] = [dict(code=fault, severity="FAULT")]
+        self.app.receive(message)
+        self.app.refresh_controls()
+
+    def test_grounded_apply_and_planned_display(self):
+        self.standing()
+        self.assertEqual(str(self.app.apply_button["state"]), "normal")
+        self.assertIn("162.00", self.app.planned_text.get())
+        self.app.height.set("165")
+        self.app.apply_posture()
+        self.assertEqual(self.app.queued_action, ("set_posture", dict(height_m=.165, roll_rad=0, pitch_rad=0)))
+
+    def test_only_link_fault_allows_fresh_grounded_request(self):
+        self.standing("LOCO_CONTROL_LINK_LOST")
+        self.assertEqual(str(self.app.apply_button["state"]), "normal")
+        self.assertIn("fresh valid posture", self.app.progress_text.get())
+        self.standing("LOCO_TIMING_ERROR")
+        self.assertEqual(str(self.app.apply_button["state"]), "disabled")
+        self.assertEqual(str(self.app.disable_button["state"]), "normal")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

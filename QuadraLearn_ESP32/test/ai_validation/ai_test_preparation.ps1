@@ -12,6 +12,7 @@ Get-ChildItem -LiteralPath $libRoot -Directory | ForEach-Object {
 }
 $sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
+    'Locomotion\src\internal\posture_controller.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
     'Kinematics\src\inverse_kinematics.cpp','Kinematics\src\forward_kinematics.cpp',
@@ -31,6 +32,14 @@ try {
     foreach($case in @('math','lifecycle','faults','protocol','invalid_config')) {
         & $binary $case $FixturePath
         if($LASTEXITCODE -ne 0) { throw "AI preparation test failed: $case" }
+    }
+    $groundedSources=@((Join-Path $PSScriptRoot 'ai_grounded_posture_test.cpp'))+$sources[1..($sources.Length-1)]
+    $groundedBinary=Join-Path $out 'grounded_posture.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @groundedSources '-o' $groundedBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI grounded posture build failed.' }
+    foreach($case in @('geometry','recovery','faults','wire')) {
+        & $groundedBinary $case
+        if($LASTEXITCODE -ne 0) { throw "AI grounded posture test failed: $case" }
     }
     #Exercise the actual application and PWM service, using existing fake hardware.
     $appIncludes=$includes+@('-I',(Join-Path $PSScriptRoot 'pwm_mocks'),'-I',(Join-Path $firmwareRoot 'src\bench'))
