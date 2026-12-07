@@ -96,7 +96,7 @@ class SupportStepApp(RobotApp):
         self.read_settings_button.pack(side="left", padx=10)
         columns = ttk.Frame(content)
         columns.pack(fill="x", pady=5)
-        tuning = ttk.LabelFrame(columns, text="Temporary tuning — positive forward / positive left", padding=7)
+        tuning = ttk.LabelFrame(columns, text="Shared motion tuning (RAM) — positive forward / positive left", padding=7)
         tuning.pack(side="left", fill="both", expand=True)
         for row, (key, label, _) in enumerate(FIELDS):
             ttk.Label(tuning, text=label).grid(row=row, column=0, sticky="w", pady=1)
@@ -148,7 +148,7 @@ class SupportStepApp(RobotApp):
             if not isinstance(settings[key], list):
                 self.fields[key].set(f"{settings[key] * scale:.10g}")
         self.load_trims()
-        self.settings_text.set("Accepted tuning loaded. Trims belong to the selected leg; other tuning is shared. Export records accepted values.")
+        self.settings_text.set("Accepted RAM tuning is shared with Walking in this session. Foot-up hold and single-foot travel are trial-only. Reboot restores C++ defaults.")
 
     def params(self):
         if not self.info or not self.accepted_settings:
@@ -183,6 +183,9 @@ class SupportStepApp(RobotApp):
             elif message.get("module") == "support_step" and "settings" in message:
                 self.load_settings(message["settings"])
                 self.info["settings"] = copy.deepcopy(message["settings"])
+                # Refresh exported walking settings from their firmware owner.
+                if message.get("request_command") == "apply_settings":
+                    self.queue("get_info", {}, module="system")
         s = (self.status or {}).get("support_step", {})
         if not s:
             return
@@ -226,7 +229,9 @@ class SupportStepApp(RobotApp):
         op = (self.status or {}).get("command", {}).get("set_posture", {}).get("latest", {})
         ready = idle and self.status.get("state") == "STATE_STANDING" and op.get("result") != "OP_IN_PROGRESS"
         for button, allowed in ((self.run_button, ready), (self.preview_button, ready),
-                                (self.apply_tuning_button, idle), (self.read_settings_button, available),
+                                (self.apply_tuning_button, idle and not self.status.get("start_active")
+                                 and self.status.get("state") in ("STATE_DISABLED", "STATE_WAITING_FOR_FLOOR", "STATE_STANDING")
+                                 and op.get("result") != "OP_IN_PROGRESS"), (self.read_settings_button, available),
                                 (self.stop_trial_button, available and busy and not paused),
                                 (self.recover_button, available and paused and not busy)):
             button["state"] = "normal" if allowed else "disabled"

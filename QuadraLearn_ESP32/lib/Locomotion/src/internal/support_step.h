@@ -35,7 +35,7 @@ RequestResult support_step_begin(const LocomotionConfig *config, const SupportSh
     const double current_body_xy_W_m[2], double heading_rad, const double feet_W_m[LEG_COUNT][3],
     const double held_correction_rad[2], SupportStepMotion *out);
 //New vertical landing from a held pose; x/y and reference height remain fixed.
-void support_step_land(const SupportStepMotion *previous, const SupportStepTiming *timing,
+void support_step_land(const SupportStepMotion *previous,
     const SupportStepPose *held, SupportStepMotion *out);
 //Pure time sample. Contacts and transitions are planned, never sensor-confirmed.
 void support_step_sample(const SupportStepMotion *motion, double elapsed_s, SupportStepPose *out);

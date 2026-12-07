@@ -89,7 +89,7 @@ typedef enum {
     LOCO_OUTPUT_ERROR,          /**< The output service reported a failure. */
     LOCO_TIMING_ERROR,          /**< Movement timing cannot be progressed as required. */
     LOCO_CONTROL_LINK_LOST,     /**< Remote movement interrupted; explicit recovery required. */
-    LOCO_STAGE_UNAVAILABLE,     /**< Walking is not implemented yet. */
+    LOCO_STAGE_UNAVAILABLE,     /**< Requested optional stage is unavailable. */
     LOCO_SUPPORT_GEOMETRY,      /**< Planned contacts cannot form a flat support polygon. */
     LOCO_SUPPORT_MARGIN,        /**< Estimated CoM is outside the required inset support. */
     LOCO_SHIFT_LIMIT,           /**< Horizontal shift exceeds its configured bound. */
@@ -294,6 +294,21 @@ typedef struct {
     unsigned limit_flags[2]; /**< Bitwise AttitudeLimit values. */
 } AttitudeCorrectionStatus;
 
+/** Planned crawl phase; CHECKING holds while bounded lookahead runs. */
+typedef enum { CRAWL_IDLE, CRAWL_CHECKING, CRAWL_TRANSFER, CRAWL_SHIFT_HOLD,
+    CRAWL_LIFT, CRAWL_MOVE, CRAWL_LOWER, CRAWL_BOUNDARY, CRAWL_RETURN_BODY,
+    CRAWL_COMPLETE, CRAWL_PAUSED } CrawlPhase;
+/** World-frame foot BOTTOMS and body reference; not measured odometry/contact. */
+typedef struct {
+    bool valid, returning_nominal, all_feet_down;
+    CrawlPhase phase;
+    LegId swing_leg; /**< NONE outside a planned swing. */
+    uint32_t cycle_count, step_count; /**< Walking only; return steps excluded. */
+    double reference_xy_W_m[2], body_origin_W_m[3], heading_rad;
+    double support_shift_W_m[2], foot_bottom_W_m[LEG_COUNT][3];
+    double estimated_com_W_m[3], predicted_margin_m, joint_headroom_rad;
+} CrawlStatus;
+
 /**
  * @brief Coherent public snapshot copied by locomotion_get_status.
  * Locomotion publishes this record; callers may read/modify their own copies only.
@@ -316,9 +331,10 @@ typedef struct {
     PostureCommand planned_posture; /**< Geometric posture of the last acknowledged target batch. */
     bool planned_posture_valid; /**< False during preparation, after disable or output failure. */
     AttitudeCorrectionStatus attitude; /**< Correction never changes requested_posture. */
+    CrawlStatus crawl; /**< Repeating crawl / return progress; planned values. */
     Gait gait;                /**< Latest accepted gait selection. */
     MotionCommand requested_motion; /**< Latest accepted forward/yaw pair. */
-    MotionCommand applied_motion;   /**< Current planned pair after smoothing/start-stop handling. */
+    MotionCommand applied_motion;   /**< Instantaneous travel-reference rate; excludes support sway, not odometry. */
     bool motion_request_valid; /**< Whether motion_request_id identifies an accepted request. */
     uint32_t motion_request_id; /**< Latest accepted motion request; separate from finite actions. */
     CommandProgress command[CMD_COUNT];       /**< Per-command current/recent results. */

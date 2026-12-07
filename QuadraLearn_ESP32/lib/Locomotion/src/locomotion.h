@@ -1,8 +1,8 @@
 /**
  * @file locomotion.h
  * @brief Public C-style locomotion interface: nine caller operations and application hooks.
- * Preparation, grounded posture and IMU correction are implemented. Walking is deferred.
- * Deferred calls return LOCO_STAGE_UNAVAILABLE; full future contracts remain below.
+ * Preparation, grounded posture, IMU correction and repeating crawl are implemented.
+ * Trot is deferred; the application owns the cooperative update loop.
  * The application serializes all calls; this interface does not promise concurrent callers.
  * Input records are consumed/copied during calls. Configuration remains available for runtime.
  * All required pointers are non-null. Angles are radians; time uses the ESP32 clock.
@@ -90,7 +90,7 @@ RequestResult locomotion_set_posture(
  * Allowed in the same situations as set_posture. Does not move the robot or
  * enable output. Unsupported selection preserves the previous gait.
  * Completion: command[CMD_SELECT_GAIT] is completed and status.gait is updated.
- * @note Deferred: crawl returns LOCO_STAGE_UNAVAILABLE; trot remains unsupported.
+ * @note Crawl is implemented; trot remains unsupported.
  */
 RequestResult locomotion_select_gait(
     const RequestContext *request,
@@ -108,7 +108,7 @@ RequestResult locomotion_select_gait(
  * Nonzero received during that landing waits for landing to finish, then resumes.
  * After explicit Stop it only stores: a fresh Start is needed. Crossing zero while
  * smoothing a reversal is not itself a pause. Read requested/applied_motion in status.
- * @note Deferred: this stage returns LOCO_STAGE_UNAVAILABLE without storing motion.
+ * @note Upcoming steps use the latest pair; an airborne target stays fixed.
  */
 RequestResult locomotion_set_motion(
     const RequestContext *request,
@@ -155,7 +155,7 @@ RequestResult locomotion_confirm_on_floor(
  * Zero motion may stay standing with Start active. Repeated Start does not reset
  * phase or ramps. Completion means permission is active, not that walking is finished.
  * Read ready_for_start/readiness_reason before a new Start after explicit/fault stop.
- * @note Deferred: this stage returns LOCO_STAGE_UNAVAILABLE and cannot start walking.
+ * @note The gait clock runs in locomotion_update, not in this call.
  */
 RequestResult locomotion_start(
     const RequestContext *request
@@ -171,7 +171,9 @@ RequestResult locomotion_start(
  * An existing posture adjustment may finish. Repetition does not restart the stop.
  * Completion: command[CMD_STOP] completes after planned landing/repositioning, with
  * Start off. Failure reports the actual fault/hold response, not false completion.
- * @note This stage can only report ALREADY_STOPPED after floor confirmation.
+ * @note After a fault, a fresh Stop with healthy IMU/link/output explicitly plans
+ * a vertical landing from the held pose, then nominal restoration. It never resumes
+ * walking. If that path fails its checks, targets remain held and the fault is reported.
  */
 RequestResult locomotion_stop(
     const RequestContext *request
@@ -208,7 +210,8 @@ void locomotion_get_status(
 /** Application hook: interrupt preparation or grounded adjustment on heartbeat loss.
  * Hold valid targets, report the fault and never resume automatically or disable PWM.
  * The application also cancels a still-pending output enable before servicing it.
- * Grounded recovery uses a fresh set_posture; preparation still requires Disable/Prepare.
+ * Grounded recovery uses set_posture with all feet down, or Stop to land/return.
+ * Preparation still requires Disable/Prepare.
  */
 void locomotion_notify_control_loss(uint64_t now_us);
 

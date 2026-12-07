@@ -17,8 +17,8 @@ static RequestResult result(LocoCode code)
 int support_step_settings_valid(const SupportShiftSettings *s)
 {
     if (!s) return 0;
-    const double positive[]={s->maximum_shift_m,s->shift_speed_m_s,s->foot_speed_m_s};
-    const double nonnegative[]={s->margin_m,s->swing_lift_m,s->com_allowance_m,s->correction_reserve_rad};
+    const double positive[]={s->maximum_shift_m,s->shift_speed_m_s,s->foot_speed_m_s,s->minimum_motion_s};
+    const double nonnegative[]={s->margin_m,s->swing_lift_m,s->com_allowance_m,s->correction_reserve_rad,s->shift_hold_s};
     for (unsigned i=0;i<sizeof(positive)/sizeof(*positive);i++) if (!isfinite(positive[i]) || positive[i]<=0) return 0;
     for (unsigned i=0;i<sizeof(nonnegative)/sizeof(*nonnegative);i++) if (!isfinite(nonnegative[i]) || nonnegative[i]<0) return 0;
     if (!isfinite(s->step_forward_m) || s->correction_reserve_rad>0.5) return 0;
@@ -56,13 +56,13 @@ RequestResult support_step_begin(const LocomotionConfig *c, const SupportShiftSe
     LocoCode code=support_shift_plan(c,&in,s->maximum_shift_m,&m.shift);
     if (code!=LOCO_OK) return result(code);
     double dx=m.shift.body_target_W_m[0]-body[0],dy=m.shift.body_target_W_m[1]-body[1];
-    m.duration_s[0]=duration(hypot(dx,dy),s->shift_speed_m_s,timing->minimum_motion_s);
-    m.duration_s[1]=timing->shift_hold_s;
+    m.duration_s[0]=duration(hypot(dx,dy),s->shift_speed_m_s,s->minimum_motion_s);
+    m.duration_s[1]=s->shift_hold_s;
     if (mode!=SUPPORT_SHIFT_ONLY) {
         if (s->swing_lift_m<=0) return result(LOCO_INVALID_ARGUMENT);
-        m.duration_s[2]=m.duration_s[5]=duration(s->swing_lift_m,s->foot_speed_m_s,timing->minimum_motion_s);
+        m.duration_s[2]=m.duration_s[5]=duration(s->swing_lift_m,s->foot_speed_m_s,s->minimum_motion_s);
         m.duration_s[3]=timing->raised_hold_s;
-        m.duration_s[4]=mode==SUPPORT_SMALL_STEP ? duration(s->step_forward_m,s->foot_speed_m_s,timing->minimum_motion_s) : 0;
+        m.duration_s[4]=mode==SUPPORT_SMALL_STEP ? duration(s->step_forward_m,s->foot_speed_m_s,s->minimum_motion_s) : 0;
     }
     *out=m;return result(LOCO_OK);
 }
@@ -101,14 +101,14 @@ void support_step_sample(const SupportStepMotion *m, double time, SupportStepPos
     }
     *out=p;
 }
-void support_step_land(const SupportStepMotion *old, const SupportStepTiming *timing,
+void support_step_land(const SupportStepMotion *old,
     const SupportStepPose *held, SupportStepMotion *out)
 {
     SupportStepMotion m=*old;m.elapsed_s=0;m.landing_only=1;
     memset(m.duration_s,0,sizeof(m.duration_s));
     memcpy(m.initial_feet_W_m,held->foot_bottom_W_m,sizeof(m.initial_feet_W_m));
     for (int k=0;k<2;k++) m.start_body_xy_W_m[k]=m.shift.body_target_W_m[k]=held->body_xy_W_m[k];
-    m.duration_s[5]=duration(held->foot_bottom_W_m[m.leg][2],m.settings.foot_speed_m_s,timing->minimum_motion_s);
+    m.duration_s[5]=duration(held->foot_bottom_W_m[m.leg][2],m.settings.foot_speed_m_s,m.settings.minimum_motion_s);
     *out=m;
 }
 RequestResult support_step_check(const LocomotionConfig *c, const SupportStepMotion *m,

@@ -28,7 +28,7 @@ static void settings_json(cJSON *o,const SupportTrialStatus *s)
     const SupportShiftSettings *v=&s->settings;
     const double values[]={v->margin_m,0,0,v->maximum_shift_m,v->shift_speed_m_s,v->swing_lift_m,
         v->step_forward_m,v->foot_speed_m_s,v->com_allowance_m,v->correction_reserve_rad,
-        s->timing.minimum_motion_s,s->timing.shift_hold_s,s->timing.raised_hold_s};
+        v->minimum_motion_s,v->shift_hold_s,s->timing.raised_hold_s};
     cJSON *a=cJSON_AddObjectToObject(o,"settings");
     for(unsigned k=0;k<sizeof(values)/sizeof(*values);k++) if(k!=1 && k!=2)
         number(a,SUPPORT_TUNE_BOUNDS[k].name,values[k]);
@@ -82,7 +82,7 @@ static cJSON *handle(const char *module,const char *command,const cJSON *params,
         SupportTrialStatus s;locomotion_trial_get_status(&s);SupportShiftSettings *v=&s.settings;
         double *fields[]={&v->margin_m,NULL,NULL,&v->maximum_shift_m,&v->shift_speed_m_s,&v->swing_lift_m,
             &v->step_forward_m,&v->foot_speed_m_s,&v->com_allowance_m,&v->correction_reserve_rad,
-            &s.timing.minimum_motion_s,&s.timing.shift_hold_s,&s.timing.raised_hold_s};
+            &v->minimum_motion_s,&v->shift_hold_s,&s.timing.raised_hold_s};
         unsigned count=sizeof(fields)/sizeof(*fields);int valid=leg>=0 && n==(int)count+1;
         if (leg>=0) { fields[1]=&v->trim_forward_m[leg];fields[2]=&v->trim_left_m[leg]; }
         for(unsigned k=0;valid && k<count;k++) {
@@ -104,8 +104,8 @@ static cJSON *handle(const char *module,const char *command,const cJSON *params,
 static const RequestRouterExtension extension={"support_step",handle,write_status,write_info};
 
 //Register trial actions on the same UART owner; no service or main-loop duplicate.
-void support_step_app_initialize(void)
+void support_step_app_initialize(LocomotionConfig *settings)
 {
-    locomotion_trial_initialize(&SUPPORT_STEP_TIMING);
+    locomotion_trial_initialize(settings,&SUPPORT_STEP_TIMING);
     request_router_set_extension(&extension);
 }

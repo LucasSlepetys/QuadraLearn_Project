@@ -65,7 +65,7 @@ static cJSON *system_reply(uint32_t id, const char *command)
     if (same(command,"get_info")) {
         cJSON *info = cJSON_AddObjectToObject(o,"info");
         cJSON_AddStringToObject(info,"application",extension ? extension->application : "robot_preparation");
-        cJSON_AddStringToObject(info,"stage","grounded_posture_and_imu_correction");
+        cJSON_AddStringToObject(info,"stage","repeating_crawl");
         cJSON_AddBoolToObject(info,"grounded_posture_available",1);
         cJSON_AddNumberToObject(info,"baud_rate",config->baud_rate);
         cJSON_AddNumberToObject(info,"heartbeat_interval_us",(double)config->heartbeat_interval_us);
@@ -73,9 +73,27 @@ static cJSON *system_reply(uint32_t id, const char *command)
         cJSON_AddNumberToObject(info,"status_period_us",(double)config->status_period_us);
         cJSON_AddStringToObject(info,"heartbeat_module","system");
         cJSON_AddStringToObject(info,"heartbeat_command","heartbeat");
-        cJSON_AddBoolToObject(info,"walking_available",0);
+        cJSON_AddBoolToObject(info,"walking_available",1);
         cJSON_AddBoolToObject(info,"imu_correction_available",1);
         if (locomotion_config) {
+            const CrawlSettings *c=&locomotion_config->crawl;
+            const SupportShiftSettings *support=&locomotion_config->support;
+            cJSON *walk=cJSON_AddObjectToObject(info,"crawl_settings");
+            const char *crawl_keys[]={"cycle_s","default_forward_m_s","default_yaw_rate_rad_s","max_stride_m",
+                "max_cycle_yaw_rad","velocity_ramp_m_s2","yaw_ramp_rad_s2","minimum_motion_s","shift_hold_s",
+                "body_yaw_speed_rad_s","nominal_tolerance_m"};
+            const double crawl_values[]={c->cycle_s,c->default_forward_m_s,c->default_yaw_rate_rad_s,c->max_stride_m,
+                c->max_cycle_yaw_rad,c->velocity_ramp_m_s2,c->yaw_ramp_rad_s2,support->minimum_motion_s,support->shift_hold_s,
+                c->body_yaw_speed_rad_s,c->nominal_tolerance_m};
+            for(unsigned k=0;k<sizeof(crawl_values)/sizeof(*crawl_values);k++) cJSON_AddNumberToObject(walk,crawl_keys[k],crawl_values[k]);
+            cJSON_AddNumberToObject(walk,"lookahead_intervals",c->lookahead_intervals);
+            cJSON_AddNumberToObject(walk,"support_margin_m",support->margin_m);
+            cJSON_AddNumberToObject(walk,"max_joint_speed_rad_s",locomotion_config->max_joint_speed_rad_s);
+            cJSON_AddNumberToObject(walk,"lookahead_points_per_update",c->lookahead_points_per_update);
+            cJSON_AddNumberToObject(walk,"com_allowance_m",locomotion_config->support.com_allowance_m);
+            cJSON_AddNumberToObject(walk,"swing_lift_m",support->swing_lift_m);
+            cJSON_AddNumberToObject(walk,"shift_speed_m_s",locomotion_config->support.shift_speed_m_s);
+            cJSON_AddNumberToObject(walk,"foot_speed_m_s",locomotion_config->support.foot_speed_m_s);
             const AttitudeCorrectionSettings *s=&locomotion_config->attitude;
             cJSON *a=cJSON_AddObjectToObject(info,"attitude_settings");
             cJSON_AddBoolToObject(a,"enabled",s->enabled);
@@ -121,7 +139,9 @@ static void dispatch(const char *line, uint64_t now_us)
         static LocomotionStatus state;
         locomotion_get_status(&state);
         int needs_link = (same(command,"prepare") && cJSON_GetArraySize(params)==0)
-            || (same(command,"set_posture") && state.floor_confirmed);
+            || (same(command,"set_posture") && state.floor_confirmed)
+            || same(command,"start")
+            || (same(command,"stop") && state.state==STATE_FAULT_HOLD);
         if (needs_link && !link.healthy) {
             result.request_id = id; result.code = LOCO_CONTROL_LINK_LOST; result.leg = LEG_NONE; result.joint = JOINT_NONE;
         } else error = locomotion_protocol_handle(command,params,&request,&result,&include_status);

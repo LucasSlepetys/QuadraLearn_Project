@@ -1,10 +1,11 @@
 """Normal robot controls: preparation, grounded posture and explicit disable.
 Uses the production JSON contract that the Raspberry Pi will use later.
-Grounded IMU correction is active after floor confirmation; walking comes later.
+Grounded IMU correction stays active through crawl and nominal restoration.
 """
 
 # & "C:\Users\lucas\miniconda3\envs\quadruped\python.exe" "C:\Users\lucas\Desktop\QuadraLearn Project\pc_tools\robot_ui\robot_ui.py"
 
+import copy
 import json
 import math
 import time
@@ -13,6 +14,7 @@ from tkinter import ttk, filedialog
 
 from robot_link import RobotLink, list_ports
 from attitude_panel import AttitudePanel, fault_message
+from walking_panel import WalkingPanel
 
 
 def posture_from_entries(height_mm, roll_deg, pitch_deg):
@@ -45,7 +47,8 @@ class RobotApp:
     application_id = "robot_preparation"
     environment = "robot"
     window_title = "QuadraLearn - normal robot posture"
-    heading = "Robot preparation and posture"
+    heading = "Robot posture and crawl"
+    history_limit = 2000
     export_name = "robot_attitude_observation.json"
 
     def __init__(self, root):
@@ -60,6 +63,7 @@ class RobotApp:
         self.fault_seen = None
         self.queued_action = None
         self.history = []
+        self.history_dropped = 0
         self.port = tk.StringVar()
         self.baud = tk.StringVar(value="115200")  # Opening the port precedes get_info.
         self.height = tk.StringVar()
@@ -130,16 +134,18 @@ class RobotApp:
         self.attitude_panel = AttitudePanel(tabs)
         tabs.add(overview, text="Operations")
         tabs.add(self.attitude_panel, text="Attitude correction")
+        self.walking_panel = WalkingPanel(tabs, self)
+        tabs.add(self.walking_panel, text="Walking")
         self.operations = ttk.Treeview(overview, columns=("operation", "id", "result", "stage"), show="headings", height=4)
         for key, label, width in (("operation", "Operation", 200), ("id", "Request ID", 95),
                                   ("result", "Result", 190), ("stage", "Stage", 320)):
             self.operations.heading(key, text=label)
             self.operations.column(key, width=width, anchor="w")
-        for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
+        for command in ("set_posture", "prepare", "confirm_on_floor", "start", "stop", "disable_pwm"):
             self.operations.insert("", "end", iid=command, values=(command, "--", "OP_NONE", "--"))
         self.operations.pack(fill="x", pady=8)
         ttk.Label(overview, textvariable=self.warning, foreground="#9b5700", wraplength=950).pack(anchor="w")
-        ttk.Label(overview, text="After On the floor, IMU correction stays active. Walking comes later. See the Attitude correction tab.",
+        ttk.Label(overview, text="After On the floor, IMU correction stays active. Use Walking for crawl and nominal return.",
                   wraplength=950).pack(anchor="w", pady=8)
         self.refresh_ports()
         self.refresh_controls()
@@ -156,8 +162,10 @@ class RobotApp:
             self.error.set(str(exc))
 
     def record(self, direction, message):
-        self.history.append(dict(pc_time_s=time.time(), direction=direction, message=message))
-        self.history = self.history[-2000:]
+        self.history.append(dict(pc_time_s=time.time(), direction=direction, message=copy.deepcopy(message)))
+        if len(self.history) > self.history_limit:
+            self.history_dropped += len(self.history) - self.history_limit
+            self.history = self.history[-self.history_limit:]
 
     def send(self, module, command, params=None, urgent=False):
         message = self.link.request(module, command, params, urgent)
@@ -173,6 +181,9 @@ class RobotApp:
             self.link.connect(self.port.get(), int(self.baud.get()))
             self.info = self.status = self.boot_id = None
             self.posture_loaded = self.heartbeat_confirmed = False
+            self.walking_panel.loaded = False
+            if hasattr(self, "test_loaded"):
+                self.test_loaded = False
             self.queued_action = None
             self.supported.set(False)
             self.send("system", "get_info")
@@ -269,7 +280,7 @@ class RobotApp:
             else:
                 self.planned_text.set("Planned posture unavailable — not a measured IMU value.")
             self.state_text.set(f"{s['state']} | {s['pwm_state']} | floor confirmed: {s['floor_confirmed']}")
-            for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
+            for command in ("set_posture", "prepare", "confirm_on_floor", "start", "stop", "disable_pwm"):
                 op = s.get("command", {}).get(command, {}).get("latest", {})
                 self.operations.item(command, values=(command, op.get("request_id", "--"), op.get("result", "OP_NONE"), op.get("stage", "--")))
             if s["state"] == "STATE_WAITING_FOR_FLOOR":
@@ -278,6 +289,10 @@ class RobotApp:
                 self.progress_text.set("Paused: holding all targets. Restore IMU/link health, then Apply posture explicitly to continue."
                                        if self.recoverable_hold(s) else
                                        "Interrupted: holding last valid targets. Inspect the error; support → Disable PWM → fresh Prepare.")
+            elif s["state"] in ("STATE_WALKING", "STATE_PAUSING", "STATE_STOPPING", "STATE_FAULT_STOPPING") or s.get("start_active"):
+                op = s.get("command", {}).get("stop", {}).get("latest", {})
+                self.progress_text.set(f"{s['state']} | Stop: {op.get('result', '--')} / {op.get('stage', '--')}. "
+                                       "IMU correction is active. See Walking for phase/support and explicit stopping.")
             elif s["floor_confirmed"]:
                 self.supported.set(False)
                 op = s.get("command", {}).get("set_posture", {}).get("latest", {})
@@ -294,6 +309,9 @@ class RobotApp:
                     self.fault_seen = identity
                     self.error.set(fault_message(fault))
 
+        if (self.status or {}).get("state") == "STATE_FAULT_HOLD" and (self.status or {}).get("crawl", {}).get("valid"):
+            self.progress_text.set("Targets held; no automatic resume. Restore IMU/link health, then Stop / return to nominal. "
+                                   "If the checked landing cannot run, support the robot before Disable PWM.")
         self.attitude_panel.update_status(self.status or {}, self.info)
 
     @staticmethod
@@ -301,7 +319,7 @@ class RobotApp:
         faults = [p["code"] for p in status.get("problem", []) if p.get("severity") == "FAULT"]
         return (status.get("state") == "STATE_FAULT_HOLD" and status.get("floor_confirmed")
                 and status.get("prepared") and status.get("planned_posture_valid")
-                and status.get("pwm_state") == "PWM_ENABLED" and bool(faults)
+                and status.get("pwm_state") == "PWM_ENABLED" and status.get("crawl", {}).get("all_feet_down", True) and bool(faults)
                 and all(code in ("LOCO_CONTROL_LINK_LOST", "LOCO_IMU_INVALID", "LOCO_IMU_STALE") for code in faults))
 
     def refresh_controls(self):
@@ -322,6 +340,8 @@ class RobotApp:
                                 (self.read_button, connected and self.info is not None and self.queued_action is None),
                                 (self.disable_button, connected)):
             button["state"] = "normal" if allowed else "disabled"
+        if hasattr(self, "walking_panel"):
+            self.walking_panel.update_status(available)
 
     def tick(self):
         try:
@@ -350,7 +370,8 @@ class RobotApp:
         if filename:
             with open(filename, "w", encoding="utf-8") as file:
                 json.dump(dict(application=self.application_id, info=self.info, status=self.status,
-                               last_error=self.error.get(), history=self.history), file, indent=2, allow_nan=False)
+                               last_error=self.error.get(), history=self.history,
+                               history_truncated=self.history_dropped > 0, history_dropped=self.history_dropped), file, indent=2, allow_nan=False)
 
     def close(self):
         self.link.close()  # Stops heartbeat; never silently sends Disable PWM.

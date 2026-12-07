@@ -136,6 +136,31 @@ static void write_attitude(cJSON *o, const AttitudeCorrectionStatus *a)
     for (int k=0; k<2; k++) cJSON_AddItemToArray(flags,cJSON_CreateNumber(a->limit_flags[k]));
 }
 
+static void vector(cJSON *o,const char *key,const double *values,int n)
+{
+    cJSON *a=cJSON_AddArrayToObject(o,key);
+    for(int k=0;k<n;k++) cJSON_AddItemToArray(a,isfinite(values[k])
+        ? cJSON_CreateNumber(round(values[k]*1e6)/1e6) : cJSON_CreateNull());
+}
+static void write_crawl(cJSON *o,const CrawlStatus *s)
+{
+    static const char *const phases[]={"IDLE","CHECKING","TRANSFER","SHIFT_HOLD","LIFT","MOVE",
+        "LOWER","BOUNDARY","RETURN_BODY","COMPLETE","PAUSED"};
+    cJSON *v=cJSON_AddObjectToObject(o,"crawl");
+    cJSON_AddBoolToObject(v,"valid",s->valid);
+    cJSON_AddStringToObject(v,"phase",safe_name(s->phase,phases,11));
+    cJSON_AddBoolToObject(v,"returning_nominal",s->returning_nominal);
+    cJSON_AddBoolToObject(v,"all_feet_down",s->all_feet_down);
+    number(v,"swing_leg",s->swing_leg);number(v,"cycle_count",s->cycle_count);number(v,"step_count",s->step_count);
+    vector(v,"reference_xy_W_m",s->reference_xy_W_m,2);vector(v,"body_origin_W_m",s->body_origin_W_m,3);
+    vector(v,"support_shift_W_m",s->support_shift_W_m,2);vector(v,"estimated_com_W_m",s->estimated_com_W_m,3);
+    angle(v,"heading_rad",s->heading_rad);angle(v,"predicted_margin_m",s->predicted_margin_m);
+    angle(v,"joint_headroom_rad",s->joint_headroom_rad);
+    cJSON *feet=cJSON_AddObjectToObject(v,"feet_W_m");
+    static const char *const legs[]={"FL","FR","RL","RR"};
+    for(int l=0;l<4;l++) vector(feet,legs[l],s->foot_bottom_W_m[l],3);
+}
+
 static void write_problem(cJSON *o, LocoCode code, const ProblemStatus *p)
 {
     static const char *const responses[] = {"RESPONSE_NONE","RESPONSE_CONTINUING","RESPONSE_LANDING_TO_HOLD","RESPONSE_HOLDING_TARGETS"};
@@ -182,6 +207,7 @@ cJSON *locomotion_protocol_write_status(void)
     number(planned,"roll_rad",s.planned_posture.roll_rad);
     number(planned,"pitch_rad",s.planned_posture.pitch_rad);
     write_attitude(o,&s.attitude);
+    write_crawl(o,&s.crawl);
     cJSON_AddStringToObject(o,"gait",s.gait==GAIT_TROT ? "trot" : "crawl");
     cJSON *requested = cJSON_AddObjectToObject(o,"requested_motion"), *applied = cJSON_AddObjectToObject(o,"applied_motion");
     number(requested,"forward_m_s",s.requested_motion.forward_m_s); number(requested,"yaw_rate_rad_s",s.requested_motion.yaw_rate_rad_s);

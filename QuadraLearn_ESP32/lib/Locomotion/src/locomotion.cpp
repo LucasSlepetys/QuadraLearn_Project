@@ -2,7 +2,7 @@
  * Normal posture coordinator: prepare, confirm floor and adjust planted-foot posture.
  * Receives sensor/output snapshots; publishes instructions, never writes hardware.
  * Feedback after capture warns only. Faults hold; only explicit Disable turns PWM off.
- * Grounded IMU correction follows the clean posture reference; walking is deferred.
+ * Repeating crawl and nominal return share the grounded correction/IK pipeline.
  */
 #include "locomotion.h"
 #include "locomotion_settings.h"
@@ -10,6 +10,7 @@
 #include "internal/posture_controller.h"
 #include "internal/attitude_correction.h"
 #include "internal/support_step.h"
+#include "internal/crawl_controller.h"
 #include "coordinate_transform.h"
 #include <math.h>
 #include <string.h>
@@ -32,6 +33,7 @@ static uint32_t sequence, awaited_sequence;
 static uint64_t last_update_us, last_target_us, sent_at_us;
 static SupportTrialStatus trial;
 static SupportStepTiming trial_timing;
+static LocomotionConfig *trial_config; //Same settings owner; only the trial adapter can edit RAM tuning.
 static SupportStepMotion trial_motion, trial_checked, trial_candidate;
 static SupportStepPreview trial_preview;
 static SupportStepPose trial_pose, trial_pose_candidate;
@@ -40,7 +42,18 @@ enum TrialAction { TRIAL_NONE, TRIAL_PREVIEW, TRIAL_RUN, TRIAL_STOP, TRIAL_RECOV
 static TrialAction trial_action, trial_check_action;
 static int trial_checking, trial_output_pending, trial_has_pose;
 
-static int grounded_state(void) { return status.state==STATE_STANDING || status.state==STATE_SUPPORT_TEST; }
+static CrawlController crawl, crawl_candidate;
+static int crawl_output_pending, crawl_request_pending, crawl_fault_stop;
+
+static int crawl_state(void)
+{
+    return status.state==STATE_WALKING || status.state==STATE_PAUSING
+        || status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING
+        || (status.state==STATE_STANDING && status.start_active);
+}
+static int crawl_driving(void) { return crawl_state() && !posture.active && !posture_goal_pending; }
+static int grounded_state(void)
+{ return status.state==STATE_STANDING || status.state==STATE_SUPPORT_TEST || crawl_state(); }
 static int trial_locked(void) { return trial.busy || trial.paused; }
 
 static RequestResult reply(const RequestContext *request, LocoCode code, int accepted=0)
@@ -100,10 +113,17 @@ static void refresh_flags(void)
     else if (all_channels(CHANNEL_ENABLED)) status.pwm_state = PWM_ENABLED;
     else status.pwm_state = PWM_PARTIAL;
     refresh_attitude();
-    status.start_active = false;
-    status.ready_for_start = false;
+    status.ready_for_start = true;
     memset(status.readiness_reason,0,sizeof(status.readiness_reason));
-    status.readiness_reason[LOCO_STAGE_UNAVAILABLE] = true;
+    status.readiness_reason[LOCO_STOPPING] = status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING;
+    status.readiness_reason[LOCO_TRIAL_BUSY] = trial_locked();
+    status.readiness_reason[LOCO_NOT_READY] = status.state!=STATE_STANDING && status.state!=STATE_WALKING && status.state!=STATE_PAUSING;
+    if (configured && config->attitude.enabled && status.floor_confirmed) {
+        ImuProblemDetails details;
+        const uint32_t *epoch=attitude.epoch_known ? &attitude.reference_epoch : NULL;
+        LocoCode code=attitude_correction_check(&config->attitude,&imu_cache,last_update_us,epoch,&details);
+        if(code!=LOCO_OK) status.readiness_reason[code]=true;
+    }
     status.readiness_reason[LOCO_INVALID_CONFIGURATION] = !configured;
     status.readiness_reason[LOCO_NOT_PREPARED] = !status.prepared;
     status.readiness_reason[LOCO_NOT_ON_FLOOR] = !status.floor_confirmed;
@@ -111,8 +131,35 @@ static void refresh_flags(void)
     status.readiness_reason[LOCO_BLOCKING_FAULT] = status.state==STATE_FAULT_HOLD;
     status.readiness_reason[LOCO_POSTURE_BUSY] = status.floor_confirmed
         && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;
+    for(int c=0;c<LOCO_CODE_COUNT;c++) if(status.readiness_reason[c]) status.ready_for_start=false;
+    if(crawl.valid && posture.valid) {
+        CrawlStatus *v=&status.crawl;v->valid=status.floor_confirmed;
+        v->phase=status.state==STATE_FAULT_HOLD && !trial.paused ? CRAWL_PAUSED : crawl.phase;
+        v->returning_nominal=crawl.stopping;v->all_feet_down=crawl.pose.support_mask==15;
+        v->swing_leg=LEG_NONE;
+        for(int l=0;l<LEG_COUNT;l++) if(!(crawl.pose.support_mask&(1u<<l))) v->swing_leg=(LegId)l;
+        v->cycle_count=crawl.cycle_count;v->step_count=crawl.step_count;v->heading_rad=posture.heading_rad;
+        memcpy(v->reference_xy_W_m,crawl.pose.reference_xy_W_m,sizeof(v->reference_xy_W_m));
+        memcpy(v->foot_bottom_W_m,posture.foot_bottom_W_m,sizeof(v->foot_bottom_W_m));
+        for(int k=0;k<2;k++) {
+            v->body_origin_W_m[k]=posture.body_xy_W_m[k];
+            v->support_shift_W_m[k]=posture.body_xy_W_m[k]-crawl.pose.reference_xy_W_m[k];
+        }
+        v->body_origin_W_m[2]=posture.current.height_m;
+        double R_WB[3][3];
+        if(body_rotation_matrix(posture.heading_rad,status.planned_posture.pitch_rad,status.planned_posture.roll_rad,R_WB)==KINEMATICS_OK
+            && support_com(config,v->body_origin_W_m,R_WB,v->estimated_com_W_m)==LOCO_OK)
+            support_margin(v->foot_bottom_W_m,crawl.pose.support_mask,v->estimated_com_W_m,&v->predicted_margin_m);
+        v->joint_headroom_rad=INFINITY;
+        for(int l=0;l<LEG_COUNT;l++) for(int j=0;j<JOINT_COUNT;j++) if(output_cache.commanded[l][j].available) {
+            double q=output_cache.commanded[l][j].q_rad;
+            const ServoJointLimits *vlim=&config->servos->joint[l][j].limits;
+            v->joint_headroom_rad=fmin(v->joint_headroom_rad,fmin(q-vlim->joint_min_rad,vlim->joint_max_rad-q));
+        }
+    }
     for (int l=0; l<LEG_COUNT; l++) {
         LegPhase phase=trial_has_pose && !(trial_pose.support_mask&(1u<<l)) ? PHASE_SWING : PHASE_STANCE;
+        if(crawl.valid && !trial_has_pose) phase=(crawl.pose.support_mask&(1u<<l)) ? PHASE_STANCE : PHASE_SWING;
         LegPhaseStatus *s=&status.leg[l];
         if (s->valid && status.floor_confirmed && s->phase!=phase) {
             s->transition_count++;
@@ -139,6 +186,9 @@ static void fault(LocoCode code, uint64_t now_us, int leg=-1, int joint=-1)
         finish(CMD_DISABLE_PWM,OP_FAILED,code);
     if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
         finish(CMD_SET_POSTURE,OP_FAILED,code);
+    if (status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_FAILED,code);
+    status.start_active=false;status.applied_motion={0,0};
+    crawl.active=crawl.checking=false;crawl_output_pending=crawl_request_pending=0;
     posture_controller_hold(&posture);
     attitude_correction_hold(&attitude,now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
@@ -176,7 +226,7 @@ static void update_feedback_warnings(uint64_t now_us)
         ProblemStatus *p = &status.problem[code];
         p->active = true; p->severity = SEVERITY_WARNING;
         p->response = status.state==STATE_PREPARING
-            || status.state==STATE_SUPPORT_TEST || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+            || crawl_state() || status.state==STATE_SUPPORT_TEST || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
             ? RESPONSE_CONTINUING : RESPONSE_HOLDING_TARGETS;
         p->affected_leg[l] = p->affected_joint[l][j] = true;
     }
@@ -206,7 +256,7 @@ LocoCode locomotion_initialize(const LocomotionConfig *settings, uint32_t boot_i
         && isfinite(config->posture_height_speed_m_s) && config->posture_height_speed_m_s>0
         && isfinite(config->posture_angle_speed_rad_s) && config->posture_angle_speed_rad_s>0
         && isfinite(config->posture_min_duration_s) && config->posture_min_duration_s>0
-        && attitude_correction_settings_valid(&config->attitude);
+        && attitude_correction_settings_valid(&config->attitude) && crawl_settings_valid(config);
     if (configured) {
         status.requested_posture = config->initial_posture;
         for (int l=0; l<LEG_COUNT; l++) {
@@ -236,6 +286,8 @@ RequestResult locomotion_set_posture(const RequestContext *request, const Postur
     LocoCode code = request_check(request);
     if (code!=LOCO_OK) return reply(request,code);
     if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    if(crawl.stopping || crawl_request_pending>=2 || status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) return reply(request,LOCO_STOPPING);
+    if(crawl.valid && crawl.pose.support_mask!=15) return reply(request,LOCO_NOT_ALLOWED);
     int recover = can_recover_posture();
     RequestResult r;
     if (status.state==STATE_DISABLED) {
@@ -307,6 +359,8 @@ RequestResult locomotion_prepare(const RequestContext *request)
     captured = q_s; destination = q_g; captured_valid = 1;
     memset(&posture,0,sizeof(posture));
     trial_has_pose=0;trial.paused=trial.busy=false;trial.phase=SUPPORT_IDLE;
+    memset(&crawl,0,sizeof(crawl));memset(&status.crawl,0,sizeof(status.crawl));
+    status.start_active=false;status.applied_motion={0,0};crawl_fault_stop=crawl_request_pending=crawl_output_pending=0;
     attitude_correction_initialize(&attitude,request->now_us);
     step = PREP_ENABLE; waiting_output = 0;
     status.prepared = status.floor_confirmed = false; status.state = STATE_PREPARING;
@@ -326,6 +380,7 @@ RequestResult locomotion_confirm_on_floor(const RequestContext *request)
     r.request_id = request->request_id;
     if (!r.accepted) return r;
     status.floor_confirmed = true; status.state = STATE_STANDING;
+    crawl_controller_initialize(&crawl,posture.body_xy_W_m,posture.heading_rad,posture.foot_bottom_W_m);
     begin(CMD_CONFIRM_ON_FLOOR,request,STAGE_FINISHED);
     finish(CMD_CONFIRM_ON_FLOOR,OP_COMPLETED,LOCO_OK);
     attitude_correction_initialize(&attitude,request->now_us); last_target_us=request->now_us;
@@ -351,6 +406,9 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
         finish(CMD_PREPARE,OP_INTERRUPTED,LOCO_OK);
     if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
         finish(CMD_SET_POSTURE,OP_INTERRUPTED,LOCO_OK);
+    if(status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_INTERRUPTED,LOCO_OK);
+    status.start_active=false;status.applied_motion={0,0};status.crawl.valid=false;
+    crawl.active=crawl.checking=crawl.stopping=false;crawl_output_pending=crawl_request_pending=crawl_fault_stop=0;
     posture_controller_hold(&posture);
     attitude_correction_hold(&attitude,request->now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
@@ -367,32 +425,102 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
 
 RequestResult locomotion_select_gait(const RequestContext *request, Gait gait)
 {
-    LocoCode code = request_check(request);
-    if (code!=LOCO_OK) return reply(request,code);
-    return reply(request,gait==GAIT_CRAWL ? LOCO_STAGE_UNAVAILABLE : LOCO_UNSUPPORTED_GAIT);
+    LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
+    if(gait!=GAIT_CRAWL) return reply(request,LOCO_UNSUPPORTED_GAIT);
+    if(status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) return reply(request,LOCO_STOPPING);
+    if(status.start_active || (status.state!=STATE_STANDING && status.state!=STATE_DISABLED)) return reply(request,LOCO_NOT_ALLOWED);
+    if(trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    status.gait=gait;begin(CMD_SELECT_GAIT,request,STAGE_STORED);finish(CMD_SELECT_GAIT,OP_COMPLETED,LOCO_OK);
+    return reply(request,LOCO_OK,1);
+}
+//Check the next placement before accepting new live motion; runtime checks still apply.
+static RequestResult admit_motion(const MotionCommand *motion)
+{
+    static const LegId order[]={LEG_FR,LEG_RR,LEG_FL,LEG_RL};
+    CrawlPose from=crawl.pose;unsigned next=crawl.next_leg;
+    if(crawl.active || crawl.checking) {
+        from=crawl.plan.to;
+        if(crawl.plan.kind==CRAWL_WALK_STEP) next=(next+1)%4;
+    }
+    CrawlPlan plan;
+    RequestResult r=crawl_plan_step(config,&from,&posture.current,attitude.correction,order[next],motion,false,&plan);
+    if(!r.accepted) return r;
+    PostureCommand corrected=posture.current;
+    corrected.roll_rad+=attitude.correction[0];corrected.pitch_rad+=attitude.correction[1];
+    double t=0;
+    for(int k=0;k<5;k++) {
+        for(int point=1;point<=2;point++) {
+            CrawlPose pose;CrawlPhase phase;JointAngles q;
+            crawl_plan_sample(&plan,t+plan.duration_s[k]*point/2,&pose,&phase);
+            r=crawl_pose_check(config,&pose,&corrected,&q,NULL,NULL);
+            if(!r.accepted) return r;
+        }
+        t+=plan.duration_s[k];
+    }
+    return r;
 }
 RequestResult locomotion_set_motion(const RequestContext *request, const MotionCommand *motion)
 {
-    LocoCode code = request_check(request);
-    if (code!=LOCO_OK) return reply(request,code);
-    if (!motion || !isfinite(motion->forward_m_s) || !isfinite(motion->yaw_rate_rad_s))
-        return reply(request,LOCO_INVALID_ARGUMENT);
-    return reply(request,LOCO_STAGE_UNAVAILABLE);
+    LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
+    RequestResult r=crawl_motion_check(config,motion);r.request_id=request->request_id;
+    if(!r.accepted) return r;
+    if(status.start_active && (motion->forward_m_s!=0 || motion->yaw_rate_rad_s!=0)) {
+        r=admit_motion(motion);r.request_id=request->request_id;
+        if(!r.accepted) return r;
+    }
+    //An accepted zero stays latched through landing, even if a newer pair arrives.
+    if(status.start_active && motion->forward_m_s==0 && motion->yaw_rate_rad_s==0) {
+        crawl_request_pending=1;status.state=STATE_PAUSING;
+    }
+    status.requested_motion=*motion;status.motion_request_valid=true;status.motion_request_id=request->request_id;
+    begin(CMD_SET_MOTION,request,STAGE_STORED);finish(CMD_SET_MOTION,OP_COMPLETED,LOCO_OK);
+    return r;
 }
 RequestResult locomotion_start(const RequestContext *request)
 {
-    LocoCode code = request_check(request);
-    return reply(request,code==LOCO_OK ? LOCO_STAGE_UNAVAILABLE : code);
+    LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
+    if(status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) return reply(request,LOCO_STOPPING);
+    if(status.start_active) return reply(request,LOCO_ALREADY_ACTIVE,1);
+    refresh_flags();if(!status.ready_for_start) return reply(request,LOCO_NOT_READY);
+    if(status.requested_motion.forward_m_s!=0 || status.requested_motion.yaw_rate_rad_s!=0) {
+        RequestResult r=admit_motion(&status.requested_motion);r.request_id=request->request_id;
+        if(!r.accepted) return r;
+    }
+    status.start_active=true;crawl.stop_complete=false;crawl_fault_stop=0;trial_has_pose=0;
+    begin(CMD_START,request,STAGE_FINISHED);finish(CMD_START,OP_COMPLETED,LOCO_OK);
+    refresh_flags();return reply(request,LOCO_OK,1);
 }
+//Stop also explicitly recovers a known held crawl pose after link/IMU health returns.
 RequestResult locomotion_stop(const RequestContext *request)
 {
-    LocoCode code = request_check(request);
-    if (code!=LOCO_OK) return reply(request,code);
-    if (!status.floor_confirmed) return reply(request,LOCO_NOT_ON_FLOOR);
-    if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
-    if (status.state!=STATE_STANDING) return reply(request,LOCO_NOT_ALLOWED);
-    begin(CMD_STOP,request,STAGE_FINISHED); finish(CMD_STOP,OP_COMPLETED,LOCO_ALREADY_STOPPED);
-    return reply(request,LOCO_ALREADY_STOPPED,1);
+    LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
+    if(!status.floor_confirmed) return reply(request,LOCO_NOT_ON_FLOOR);
+    if(trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    if(status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) return reply(request,LOCO_ALREADY_STOPPING,1);
+    if(!status.planned_posture_valid || !all_channels(CHANNEL_ENABLED) || output_cache.progress==OUTPUT_FAILED
+        || output_cache.progress==OUTPUT_CANCELLED) return reply(request,LOCO_PWM_NOT_READY);
+    if(!grounded_state() && status.state!=STATE_FAULT_HOLD) return reply(request,LOCO_NOT_ALLOWED);
+    if(config->attitude.enabled) {
+        ImuProblemDetails details;
+        code=attitude_correction_check(&config->attitude,&imu_cache,request->now_us,NULL,&details);
+        if(code!=LOCO_OK) return reply(request,code);
+    }
+    int recover=status.state==STATE_FAULT_HOLD;
+    status.start_active=false;status.applied_motion={0,0};trial_has_pose=0;crawl_fault_stop=0;
+    begin(CMD_STOP,request,STAGE_LANDING);
+    if(!recover && !waiting_output && !posture.active && !posture_goal_pending
+        && !crawl.active && !crawl.checking && crawl_controller_at_nominal(&crawl,config)) {
+        finish(CMD_STOP,OP_COMPLETED,LOCO_ALREADY_STOPPED);refresh_flags();return reply(request,LOCO_ALREADY_STOPPED,1);
+    }
+    if(recover) {
+        for(int c=0;c<LOCO_CODE_COUNT;c++) if(status.problem[c].severity==SEVERITY_FAULT)
+            memset(&status.problem[c],0,sizeof(ProblemStatus));
+        attitude.reference_epoch=imu_cache.reference_epoch;attitude.epoch_known=1;
+        attitude_correction_hold(&attitude,request->now_us);
+        posture.updated_at_us=last_target_us=request->now_us;
+    }
+    crawl_request_pending=recover ? 3 : 2;status.state=STATE_STOPPING;
+    refresh_flags();return reply(request,LOCO_OK,1);
 }
 
 void locomotion_notify_control_loss(uint64_t now_us)
@@ -400,7 +528,7 @@ void locomotion_notify_control_loss(uint64_t now_us)
     if (trial.busy && trial.paused) control_loss_pending=1;
     if (initialized && status.state==STATE_PREPARING) fault(LOCO_CONTROL_LINK_LOST,now_us);
     else if (initialized && grounded_state()
-             && (config->attitude.enabled || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))
+             && (crawl_state() || config->attitude.enabled || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))
         control_loss_pending = 1; //First account for any batch already applied by ServoOutput.
 }
 
@@ -414,15 +542,14 @@ static void issue(OutputAction action, const JointAngles *targets, uint64_t now_
 }
 
 //Enable trial requests only in the dedicated application; normal Start stays unchanged.
-LocoCode locomotion_trial_initialize(const SupportStepTiming *timing)
+LocoCode locomotion_trial_initialize(LocomotionConfig *shared_settings, const SupportStepTiming *timing)
 {
     if (!initialized || !configured) return LOCO_NOT_INITIALIZED;
-    if (trial.enabled || !timing || !isfinite(timing->minimum_motion_s) || timing->minimum_motion_s<=0
-        || !isfinite(timing->shift_hold_s) || timing->shift_hold_s<0
+    if (trial.enabled || shared_settings!=config || !timing
         || !isfinite(timing->raised_hold_s) || timing->raised_hold_s<0
         || timing->preview_intervals<2 || timing->preview_intervals>200
         || !support_step_settings_valid(&config->support)) return LOCO_INVALID_ARGUMENT;
-    trial_timing=*timing;trial.enabled=true;trial.settings=config->support;trial.all_feet_down=true;
+    trial_config=shared_settings;trial_timing=*timing;trial.enabled=true;trial.settings=config->support;trial.all_feet_down=true;
     trial.last_result=reply(NULL,LOCO_OK,1);return LOCO_OK;
 }
 
@@ -433,11 +560,13 @@ RequestResult locomotion_trial_set_settings(const RequestContext *request, const
     if (code!=LOCO_OK) return reply(request,code);
     if (!trial.enabled) return reply(request,LOCO_STAGE_UNAVAILABLE);
     if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
-    if (!support_step_settings_valid(settings) || !timing || !isfinite(timing->minimum_motion_s)
-        || timing->minimum_motion_s<=0 || !isfinite(timing->shift_hold_s) || timing->shift_hold_s<0
+    if (status.start_active || (status.state!=STATE_DISABLED && status.state!=STATE_WAITING_FOR_FLOOR
+        && status.state!=STATE_STANDING) || posture.active || posture_goal_pending)
+        return reply(request,LOCO_NOT_ALLOWED);
+    if (!support_step_settings_valid(settings) || settings->swing_lift_m<=0 || !timing
         || !isfinite(timing->raised_hold_s) || timing->raised_hold_s<0
         || timing->preview_intervals<2 || timing->preview_intervals>200) return reply(request,LOCO_INVALID_ARGUMENT);
-    trial.settings=*settings;trial_timing=*timing;return reply(request,LOCO_OK,1);
+    trial_config->support=*settings;trial.settings=*settings;trial_timing=*timing;return reply(request,LOCO_OK,1);
 }
 
 static LocoCode trial_ready(const RequestContext *request, int recover)
@@ -470,9 +599,9 @@ RequestResult locomotion_trial_begin(const RequestContext *request, LegId leg, S
     LocoCode code=trial_ready(request,0);
     if (code!=LOCO_OK) return reply(request,code);
     if (trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
-    if (status.state!=STATE_STANDING || posture.active || posture_goal_pending) return reply(request,LOCO_NOT_ALLOWED);
+    if (status.start_active || status.state!=STATE_STANDING || posture.active || posture_goal_pending) return reply(request,LOCO_NOT_ALLOWED);
     if (leg<LEG_FL || leg>LEG_RR || mode<SUPPORT_SHIFT_ONLY || mode>SUPPORT_SMALL_STEP) return reply(request,LOCO_INVALID_ARGUMENT);
-    trial.leg=leg;trial.mode=mode;trial.preview_only=!execute;
+    trial.settings=config->support;trial.leg=leg;trial.mode=mode;trial.preview_only=!execute;
     return trial_queue(request,execute ? TRIAL_RUN : TRIAL_PREVIEW);
 }
 
@@ -527,7 +656,7 @@ static void trial_service(uint64_t now_us)
             trial_motion.leg=trial.leg;trial_motion.heading_rad=posture.heading_rad;
         }
         if (action==TRIAL_STOP || action==TRIAL_RECOVER)
-            support_step_land(&trial_motion,&trial_timing,&trial_pose,&trial_checked);
+            support_step_land(&trial_motion,&trial_pose,&trial_checked);
         else r=support_step_begin(config,&trial.settings,&trial_timing,trial.leg,trial.mode,
             &posture.current,posture.body_xy_W_m,posture.heading_rad,posture.foot_bottom_W_m,
             attitude.correction,&trial_checked);
@@ -570,6 +699,7 @@ void locomotion_trial_get_status(SupportTrialStatus *out)
 {
     if (!out) return;
     *out=trial;out->timing=trial_timing;
+    if (trial.enabled) out->settings=config->support;
     if (!posture.valid) return;
     out->body_origin_W_m[0]=posture.body_xy_W_m[0];out->body_origin_W_m[1]=posture.body_xy_W_m[1];
     out->body_origin_W_m[2]=posture.current.height_m;
@@ -582,16 +712,67 @@ void locomotion_trial_get_status(SupportTrialStatus *out)
             out->estimated_com_W_m,&out->predicted_margin_m);
 }
 
+//A rejected walking path may land/return from the held pose; never rewind a target.
+static void crawl_failed(RequestResult r,uint64_t now_us)
+{
+    if(crawl_fault_stop || status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) {
+        fault(r.code,now_us,r.leg,r.joint);return;
+    }
+    fault(r.code,now_us,r.leg,r.joint);
+    if(r.code!=LOCO_JOINT_LIMIT && r.code!=LOCO_UNREACHABLE_TARGET && r.code!=LOCO_SHIFT_LIMIT
+        && r.code!=LOCO_SUPPORT_MARGIN && r.code!=LOCO_RATE_LIMIT) return;
+    crawl_controller_recover(&crawl,config,&posture.current,attitude.correction);
+    crawl_fault_stop=1;status.state=STATE_FAULT_STOPPING;
+    status.problem[r.code].response=RESPONSE_LANDING_TO_HOLD;
+}
+static void crawl_service(uint64_t now_us)
+{
+    if(!crawl_driving()) return;
+    if(crawl_request_pending) {
+        int command=crawl_request_pending;crawl_request_pending=0;
+        if(command==3) crawl_controller_recover(&crawl,config,&posture.current,attitude.correction);
+        else crawl_controller_stop(&crawl,command==2);
+    }
+    if(crawl.stop_complete) {
+        crawl.stop_complete=false;
+        status.state=crawl_fault_stop ? STATE_FAULT_HOLD : STATE_STANDING;
+        status.applied_motion={0,0};
+        if(status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_COMPLETED,LOCO_OK);
+        if(crawl_fault_stop) for(int c=0;c<LOCO_CODE_COUNT;c++) if(status.problem[c].active)
+            status.problem[c].response=RESPONSE_HOLDING_TARGETS;
+        refresh_flags();return;
+    }
+    RequestResult r=crawl_controller_service(&crawl,config,&posture.current,attitude.correction,
+        &status.requested_motion,status.start_active);
+    if(!r.accepted) { crawl_failed(r,now_us);return; }
+    if(status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) {
+        if(crawl.pose.support_mask==15) status.command[CMD_STOP].latest.stage=STAGE_RETURNING_FEET;
+    } else if(crawl.active || crawl.checking) {
+        if(status.state!=STATE_PAUSING) status.state=STATE_WALKING;
+    } else status.state=STATE_STANDING;
+    refresh_flags();
+}
+
 //Slow the entire reference/correction step, then validate one complete joint batch.
 static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
 {
     double dt=(now_us-posture.updated_at_us)*1e-6, scale=1;
     RequestResult r={}; r.code=LOCO_TIMING_ERROR; r.leg=LEG_NONE; r.joint=JOINT_NONE;
     if (now_us<=posture.updated_at_us || now_us-posture.updated_at_us>config->max_update_gap_us) return r;
-    for (int n=0; n<12; n++,scale*=0.5) {
+    for (int n=0; n<12; n++) {
         posture_candidate=posture; attitude_candidate=attitude;
         JointAngles q;
-        if (status.state==STATE_SUPPORT_TEST) {
+        if(crawl_driving()) {
+            crawl_candidate=crawl;
+            crawl_controller_advance(&crawl_candidate,dt*scale,dt);
+            const CrawlPose *p=&crawl_candidate.pose;
+            posture_candidate.updated_at_us=now_us;
+            memcpy(posture_candidate.body_xy_W_m,p->body_xy_W_m,sizeof(p->body_xy_W_m));
+            memcpy(posture_candidate.foot_bottom_W_m,p->foot_bottom_W_m,sizeof(p->foot_bottom_W_m));
+            posture_candidate.heading_rad=p->heading_rad;
+            r=standing_calculate_targets_at_pose(config,&posture_candidate.current,p->body_xy_W_m,p->heading_rad,p->foot_bottom_W_m,&q);
+            if(r.accepted) posture_candidate.targets=q;
+        } else if (status.state==STATE_SUPPORT_TEST) {
             trial_candidate=trial_motion;
             if (!trial_checking && trial_action==TRIAL_NONE)
                 trial_candidate.elapsed_s=fmin(support_step_duration(&trial_candidate),trial_motion.elapsed_s+dt*scale);
@@ -603,14 +784,17 @@ static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
                 posture_candidate.heading_rad,posture_candidate.foot_bottom_W_m,&q);
             if (r.accepted) posture_candidate.targets=q;
         } else r=posture_controller_sample(&posture_candidate,config,now_us,scale,&q);
-        if (r.code==LOCO_RATE_LIMIT) continue;
+        if (r.code==LOCO_RATE_LIMIT) { scale*=0.5;continue; }
         if (!r.accepted) return r;
         corrected_candidate=posture_candidate.current;
         if (config->attitude.enabled) {
             attitude_correction_update(&attitude_candidate,&config->attitude,&posture_candidate.current,
                 posture_candidate.velocity,&imu_cache,now_us,scale,&corrected_candidate);
         }
-        if (status.state==STATE_SUPPORT_TEST) {
+        if(crawl_driving()) {
+            r=crawl_pose_check(config,&crawl_candidate.pose,&corrected_candidate,&q,NULL,NULL);
+            if(!r.accepted) return r;
+        } else if (status.state==STATE_SUPPORT_TEST) {
             r=support_step_check(config,&trial_candidate,&trial_pose_candidate,&corrected_candidate,&q,NULL,NULL);
             if (!r.accepted) return r;
         } else if (config->attitude.enabled) {
@@ -619,14 +803,18 @@ static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
             if (!r.accepted) return r;
         }
         int rate_ok=1;
+        double limit=config->max_joint_speed_rad_s;
+        double ratio=1;
         for (int l=0; l<LEG_COUNT; l++) for (int j=0; j<JOINT_COUNT; j++) {
             if (!output_cache.commanded[l][j].available || !isfinite(output_cache.commanded[l][j].q_rad)) {
                 r.accepted=false; r.code=LOCO_OUTPUT_ERROR; return r;
             }
             double dq=q.q_rad[l][j]-output_cache.commanded[l][j].q_rad;
-            if (fabs(dq)>config->max_joint_speed_rad_s*dt+1e-12) rate_ok=0;
+            if (fabs(dq)>limit*dt+1e-12) {rate_ok=0;ratio=fmin(ratio,limit*dt/fabs(dq));}
         }
         if (rate_ok) { *out=q; return r; }
+        //Use the limiting joint's ratio, then recheck the complete nonlinear target.
+        scale*=crawl_driving() ? fmin(0.95,0.98*ratio) : 0.5;
     }
     r.accepted=false; r.code=LOCO_RATE_LIMIT; return r;
 }
@@ -645,11 +833,16 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
     last_update_us = now_us; primed = 1;
     status.timestamp_us = now_us; status.update_seq++;
     for (int l=0;l<LEG_COUNT;l++) status.leg[l].lift_off=status.leg[l].touchdown=false;
+    int crawl_boundary_committed=0;
     //An applied batch remains our reference even if loss/timing now interrupts the curve.
     if (posture_output_pending && output_cache.instruction_seq==awaited_sequence
         && output_cache.progress==OUTPUT_COMPLETED && all_channels(CHANNEL_ENABLED)) {
         posture = posture_candidate; attitude=attitude_candidate; posture_output_pending = waiting_output = 0;
         status.planned_posture = corrected_candidate; status.planned_posture_valid = true;
+        if(crawl_output_pending) {
+            crawl=crawl_candidate;crawl_output_pending=0;status.applied_motion=crawl.applied_motion;
+            crawl_boundary_committed=crawl.phase==CRAWL_BOUNDARY && !crawl.active;
+        } else if(crawl.valid) crawl_controller_sync(&crawl,posture.body_xy_W_m,posture.heading_rad,posture.foot_bottom_W_m);
         if (trial_output_pending) {
             trial_motion=trial_candidate;trial_pose=trial_pose_candidate;trial_has_pose=1;trial_output_pending=0;
             if (!trial_checking && trial_action==TRIAL_NONE) trial.phase=trial_pose.phase;
@@ -668,7 +861,7 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
         && (!all_channels(CHANNEL_ENABLED) || output_cache.progress==OUTPUT_FAILED))
         fault(LOCO_OUTPUT_ERROR,now_us,output_cache.result.leg,output_cache.result.joint);
     if (configured && bad_gap && (status.state==STATE_PREPARING
-        || (grounded_state() && (config->attitude.enabled
+        || (grounded_state() && (crawl_state() || config->attitude.enabled
             || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))))
         fault(LOCO_TIMING_ERROR,now_us);
     if (control_loss_pending) fault(LOCO_CONTROL_LINK_LOST,now_us);
@@ -715,6 +908,9 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
     }
     if (trial.enabled && (grounded_state() || (status.state==STATE_FAULT_HOLD && trial.paused)))
         trial_service(now_us);
+    //Return to the caller at a committed landing boundary before scheduling another leg.
+    if(crawl_boundary_committed && !control_loss_pending && !bad_gap) { refresh_flags();return; }
+    if(crawl_state() && !waiting_output) crawl_service(now_us);
     if (grounded_state() && status.floor_confirmed) {
         if (posture_goal_pending) {
             RequestResult r = posture_controller_set_target(&posture,config,&status.requested_posture,now_us);
@@ -724,16 +920,17 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
             if (!posture.active) finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
             refresh_flags(); return;
         }
-        if ((!posture.active && !config->attitude.enabled && status.state!=STATE_SUPPORT_TEST)
+        if ((!posture.active && !config->attitude.enabled && status.state!=STATE_SUPPORT_TEST && !crawl_state())
             || now_us-last_target_us<config->control_period_us) return;
         JointAngles q;
         RequestResult r = grounded_candidate(now_us,&q);
         if (!r.accepted) {
-            fault(r.code,now_us,r.leg,r.joint);
+            if(crawl_driving()) crawl_failed(r,now_us);else fault(r.code,now_us,r.leg,r.joint);
             if (trial.paused) { trial.last_result=r;trial.last_result.request_id=trial.request_id; }
             return;
         }
         issue(OUTPUT_SET_TARGETS,&q,now_us,out_instruction);
+        crawl_output_pending=crawl_driving();
         trial_output_pending=status.state==STATE_SUPPORT_TEST;
         posture_output_pending = 1; last_target_us = now_us;
         return;

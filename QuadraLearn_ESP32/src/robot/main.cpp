@@ -2,7 +2,7 @@
  * Normal robot application: services, preparation and grounded posture requests.
  * One loop owns calls and time; Communication never advances the movement itself.
  * Only Locomotion instructions reach ServoOutput. Existing bench builds stay separate.
- * Grounded PID uses the shared IMU snapshot; walking is not implemented yet.
+ * Grounded PID and repeating crawl use the same services; tests only add a limiter.
  */
 #include <Arduino.h>
 #include "esp_timer.h"
@@ -14,6 +14,10 @@
 #include "request_router.h"
 #ifdef QUADRALEARN_SUPPORT_STEP
 #include "../bench/support_step/support_step_app.h"
+#endif
+
+#ifdef QUADRALEARN_CRAWL_TEST
+#include "../bench/crawl_test/crawl_test_app.h"
 #endif
 
 static ServoConfiguration installed;
@@ -42,7 +46,10 @@ void setup(void)
     locomotion_update((uint64_t)esp_timer_get_time(),&feedback,&imu,&output,&instruction);
     request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&settings);
 #ifdef QUADRALEARN_SUPPORT_STEP
-    support_step_app_initialize();
+    support_step_app_initialize(&settings);
+#endif
+#ifdef QUADRALEARN_CRAWL_TEST
+    crawl_test_app_initialize();
 #endif
 }
 
@@ -68,6 +75,9 @@ void loop(void)
     if (failed_submission) { output = submission_failure; failed_submission = 0; }
     ServoOutputInstruction instruction;
     locomotion_update(now_us,&feedback,&imu,&output,&instruction);
+#ifdef QUADRALEARN_CRAWL_TEST
+    crawl_test_app_update(now_us,link.healthy);
+#endif
     locomotion_get_status(&state);
     //Cancel a LOW pending enable before servicing its deadline after any interruption.
     if (state.state!=STATE_PREPARING) servo_output_cancel_pending_enable();

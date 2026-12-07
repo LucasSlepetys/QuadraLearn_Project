@@ -123,7 +123,7 @@ class UiTests(unittest.TestCase):
         self.root.destroy()
 
     def test_actual_wire_snapshot_and_stable_entries(self):
-        self.assertEqual(self.app.height.get(), "160.8")
+        self.assertEqual(float(self.app.height.get()), FIXTURE["status"]["requested_posture"]["height_m"]*1000)
         self.app.height.set("155")
         self.app.receive(copy.deepcopy(FIXTURE))
         self.assertEqual(self.app.height.get(), "155")
@@ -152,6 +152,7 @@ class UiTests(unittest.TestCase):
         s = message["status"]
         s.update(state="STATE_STANDING", floor_confirmed=True, prepared=True, start_active=False,
                  pwm_state="PWM_ENABLED", planned_posture_valid=True, problem=[])
+        s["crawl"].update(valid=True, all_feet_down=True)
         s["planned_posture"] = dict(height_m=0.162, roll_rad=.02, pitch_rad=0)
         self.app.info["grounded_posture_available"] = True
         if fault:
@@ -175,6 +176,7 @@ class UiTests(unittest.TestCase):
         s.update(state="STATE_FAULT_HOLD", floor_confirmed=True, prepared=True,
                  planned_posture_valid=True, pwm_state="PWM_ENABLED", timestamp_us=1000000, update_seq=22,
                  problem=[dict(code="LOCO_IMU_STALE", severity="FAULT")])
+        s["crawl"].update(valid=True, all_feet_down=True)
         self.app.info["attitude_settings"] = dict(kp=[.5,.5], kd_s=[.04,.04], ki_per_s=[0,0],
             max_imu_age_us=150000, max_correction_rad=[.1,.1], max_rate_rad_s=[.08,.08])
         s["attitude"]=dict(enabled=True, active=False, recovery_required=True, limited=False,
@@ -208,7 +210,7 @@ class UiTests(unittest.TestCase):
     def test_only_recoverable_fault_allows_fresh_grounded_request(self):
         self.standing("LOCO_CONTROL_LINK_LOST")
         self.assertEqual(str(self.app.apply_button["state"]), "normal")
-        self.assertIn("Apply posture explicitly", self.app.progress_text.get())
+        self.assertIn("Stop / return to nominal", self.app.progress_text.get())
         for code in ("LOCO_IMU_INVALID", "LOCO_IMU_STALE"):
             self.standing(code)
             self.assertEqual(str(self.app.apply_button["state"]), "normal")

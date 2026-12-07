@@ -12,7 +12,7 @@ typedef enum { SUPPORT_IDLE, SUPPORT_CHECKING, SUPPORT_SHIFT, SUPPORT_SHIFT_HOLD
     SUPPORT_LIFT, SUPPORT_RAISED_HOLD, SUPPORT_FORWARD, SUPPORT_LOWER,
     SUPPORT_COMPLETE, SUPPORT_PAUSED } SupportStepPhase;
 typedef struct {
-    double minimum_motion_s, shift_hold_s, raised_hold_s;
+    double raised_hold_s; /**< Test observation pause; movement timing is shared. */
     unsigned preview_intervals; /**< Samples per motion phase; checked incrementally. */
 } SupportStepTiming;
 typedef struct {
@@ -36,9 +36,9 @@ typedef struct {
 #ifdef __cplusplus
 extern "C" {
 #endif
-//Enable the finite-trial adapter once, after normal locomotion initialization.
-LocoCode locomotion_trial_initialize(const SupportStepTiming *timing);
-//Store one validated settings record in RAM; no movement or flash write.
+//Enable the trial adapter with the same mutable settings record used by Locomotion.
+LocoCode locomotion_trial_initialize(LocomotionConfig *shared_settings, const SupportStepTiming *timing);
+//Update shared RAM settings while stopped; also used by walking. No movement or flash write.
 RequestResult locomotion_trial_set_settings(const RequestContext *request, const SupportShiftSettings *settings,
     const SupportStepTiming *timing);
 //Check the complete path cooperatively; execute=false checks without moving the planned pose.

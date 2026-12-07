@@ -146,7 +146,7 @@ static void lifecycle_case(void)
 {
     setup();RequestContext r=request();CHECK(locomotion_confirm_on_floor(&r).code==LOCO_NOT_ALLOWED);
     CHECK(locomotion_stop(&r).code==LOCO_NOT_ON_FLOOR);
-    CHECK(locomotion_start(&r).code==LOCO_STAGE_UNAVAILABLE);
+    CHECK(locomotion_start(&r).code==LOCO_NOT_READY);
     prepare();
     //Later failed feedback must not change the captured ramp or disable PWM.
     feedback.joint[0][1].quality=MEASUREMENT_UNAVAILABLE;
@@ -159,7 +159,7 @@ static void lifecycle_case(void)
     CHECK(!state().leg[0].valid);
     r=request();CHECK(locomotion_confirm_on_floor(&r).accepted);
     CHECK(state().state==STATE_STANDING && state().floor_confirmed);
-    CHECK(!state().start_active && !state().ready_for_start);
+    CHECK(!state().start_active && state().ready_for_start);
     CHECK(state().leg[0].valid && !state().leg[0].touchdown);
     CHECK(locomotion_set_posture(&r,&config.initial_posture).accepted);
     tick(); //Already at this posture; no movement or extra output is required.

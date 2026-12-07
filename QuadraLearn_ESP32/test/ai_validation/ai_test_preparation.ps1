@@ -13,6 +13,7 @@ Get-ChildItem -LiteralPath $libRoot -Directory | ForEach-Object {
 $sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
     'Locomotion\src\internal\posture_controller.cpp','Locomotion\src\internal\attitude_correction.cpp',
+    'Locomotion\src\internal\crawl_plan.cpp','Locomotion\src\internal\crawl_controller.cpp',
     'Locomotion\src\internal\support_shift.cpp','Locomotion\src\internal\support_step.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
@@ -33,7 +34,7 @@ try {
     $supportBinary=Join-Path $out 'support_step.exe'
     & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @supportSources '-o' $supportBinary
     if($LASTEXITCODE -ne 0) { throw 'AI support-step build failed.' }
-    foreach($case in @('geometry','sequence','recovery','reject','stale','tuning_wire','wire')) {
+    foreach($case in @('geometry','sequence','recovery','reject','stale','tuning_wire','shared','wire')) {
         & $supportBinary $case $SupportFixturePath
         if($LASTEXITCODE -ne 0) { throw "AI support-step test failed: $case" }
     }
@@ -78,5 +79,11 @@ try {
     if($LASTEXITCODE -ne 0) { throw 'AI trial application build failed.' }
     & $trialAppBinary
     if($LASTEXITCODE -ne 0) { throw 'AI trial application checks failed.' }
+    $crawlAppSources=$appSources+@((Join-Path $firmwareRoot 'src\bench\crawl_test\crawl_test_app.cpp'))
+    $crawlAppBinary=Join-Path $out 'crawl_application.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' '-DQUADRALEARN_CRAWL_TEST' @appIncludes @crawlAppSources '-o' $crawlAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI crawl application build failed.' }
+    & $crawlAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI crawl application checks failed.' }
 } finally { $env:PATH=$savedPath }
 Write-Host "AI-only temporary build: $out"

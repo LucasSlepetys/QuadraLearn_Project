@@ -47,7 +47,7 @@ class SupportUiTests(unittest.TestCase):
 
     def test_defaults_and_stable_tuning(self):
         self.assertEqual(self.app.leg.get(), "FR")
-        self.assertEqual(self.app.fields["swing_lift_m"].get(), "20")
+        self.assertEqual(float(self.app.fields["swing_lift_m"].get()), INFO["info"]["settings"]["swing_lift_m"]*1000)
         self.app.fields["swing_lift_m"].set("25")
         self.app.receive(copy.deepcopy(STATUS))
         self.assertEqual(self.app.fields["swing_lift_m"].get(), "25")
@@ -62,6 +62,22 @@ class SupportUiTests(unittest.TestCase):
         length = len(json.dumps(wire, separators=(",", ":"))) + 1
         print("Typical tuning request:", length, "bytes")
         self.assertLess(length, 1024)
+
+    def test_shared_tuning_refreshes_walking_without_changing_speed_entry(self):
+        self.app.walking_panel.forward.set("14")
+        values = copy.deepcopy(self.app.accepted_settings)
+        values["margin_m"] = .024
+        self.app.receive(dict(type="reply", accepted=True, code="LOCO_OK", module="support_step",
+                              request_command="apply_settings", settings=values))
+        self.assertEqual(self.app.queued_action, ("get_info", {}, "system"))
+        info = copy.deepcopy(INFO)
+        info["request_command"] = "get_info"
+        info["info"]["settings"] = values
+        info["info"]["crawl_settings"]["support_margin_m"] = .024
+        self.app.receive(info)
+        self.app.refresh_controls()
+        self.assertIn("margin 24 mm", self.app.walking_panel.settings_text.get())
+        self.assertEqual(self.app.walking_panel.forward.get(), "14")
 
     def test_units_bounds_and_per_leg_trim(self):
         self.app.fields["trim_left_m"].set("12.5")

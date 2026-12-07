@@ -11,6 +11,7 @@
 #include "locomotion_trial.h"
 #include "internal/support_shift.h"
 #include "internal/support_step.h"
+#include "internal/crawl_plan.h"
 #include "../../src/bench/support_step/support_step_app.h"
 #include "../../src/bench/support_step/support_step_settings.h"
 
@@ -23,7 +24,7 @@ static void control(uint64_t dt=2000,int ack=1)
 }
 static void grounded_trial(void)
 {
-    setup();support_step_app_initialize();prepare();
+    setup();support_step_app_initialize(&config);prepare();
     for(int n=0;n<2000 && state().state==STATE_PREPARING;n++) tick();
     CHECK(state().state==STATE_WAITING_FOR_FLOOR);control(0);
     RequestContext r=request();CHECK(locomotion_confirm_on_floor(&r).accepted);
@@ -164,7 +165,7 @@ static void stale_case(void)
 static void tuning_wire_case(void)
 {
     grounded_trial();communication_initialize(115200);
-    request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);support_step_app_initialize();
+    request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);support_step_app_initialize(&config);
     expect(wire(1,"system","heartbeat").c_str(),"COMM_OK",1);control();
     const char *params="{\"leg\":\"FR\",\"margin_m\":0.005,\"trim_forward_m\":0,\"trim_left_m\":0.0123456789012345,"
         "\"maximum_shift_m\":0.08,\"shift_speed_m_s\":0.015,\"swing_lift_m\":0.025,\"step_forward_m\":0.01,"
@@ -181,9 +182,48 @@ static void tuning_wire_case(void)
     SupportTrialStatus after=trial_state();CHECK(memcmp(&before.settings,&after.settings,sizeof(before.settings))==0);
     CHECK(state().state==STATE_STANDING && state().attitude.active);
 }
+//Shared tuning must reach both paths and their wire records, without changing an active walk.
+static void shared_settings_case(void)
+{
+    grounded_trial();communication_initialize(115200);
+    request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);support_step_app_initialize(&config);
+    expect(wire(1,"system","heartbeat").c_str(),"COMM_OK",1);control();
+    cJSON *reply=exchange(wire(2,"system","get_info").c_str());
+    cJSON *info=cJSON_GetObjectItemCaseSensitive(reply,"info");
+    cJSON *values=cJSON_GetObjectItemCaseSensitive(info,"settings");
+    cJSON *walk=cJSON_GetObjectItemCaseSensitive(info,"crawl_settings");
+    const char *names[]={"swing_lift_m","shift_speed_m_s","foot_speed_m_s","minimum_motion_s","shift_hold_s"};
+    for(unsigned k=0;k<sizeof(names)/sizeof(*names);k++)
+        CHECK(fabs(cJSON_GetObjectItemCaseSensitive(values,names[k])->valuedouble
+            -cJSON_GetObjectItemCaseSensitive(walk,names[k])->valuedouble)<1e-6);
+    //The published defaults must round-trip through the advertised tuning bounds.
+    cJSON *params=cJSON_Duplicate(values,1);cJSON_AddStringToObject(params,"leg","FR");
+    cJSON_ReplaceItemInObjectCaseSensitive(params,"trim_forward_m",cJSON_CreateNumber(0));
+    cJSON_ReplaceItemInObjectCaseSensitive(params,"trim_left_m",cJSON_CreateNumber(0));
+    char *text=cJSON_PrintUnformatted(params);
+    expect(wire(3,"support_step","apply_settings",text).c_str(),"LOCO_OK",1);
+    cJSON_free(text);cJSON_Delete(params);cJSON_Delete(reply);control();
+    SupportTrialStatus t=trial_state();t.settings.margin_m=.024;t.settings.swing_lift_m=.018;
+    RequestContext r=request();CHECK(locomotion_trial_set_settings(&r,&t.settings,&t.timing).accepted);
+    CHECK(config.support.margin_m==.024 && config.support.swing_lift_m==.018);
+    reply=exchange(wire(4,"system","get_info").c_str());
+    info=cJSON_GetObjectItemCaseSensitive(reply,"info");walk=cJSON_GetObjectItemCaseSensitive(info,"crawl_settings");
+    CHECK(cJSON_GetObjectItemCaseSensitive(walk,"support_margin_m")->valuedouble==.024);
+    CHECK(cJSON_GetObjectItemCaseSensitive(walk,"swing_lift_m")->valuedouble==.018);cJSON_Delete(reply);control();
+    //The repeating-crawl planner must use the changed lift, not a copied default.
+    CrawlPose pose={};pose.support_mask=15;
+    for(int l=0;l<4;l++)for(int k=0;k<2;k++)pose.foot_bottom_W_m[l][k]=config.nominal_foot_xy_m[l][k];
+    MotionCommand motion={.001,0};CrawlPlan plan;double correction[]={0,0};
+    CHECK(crawl_plan_step(&config,&pose,&config.initial_posture,correction,LEG_FR,&motion,false,&plan).accepted);
+    CHECK(plan.lift_height_m==.018);
+    r=request();CHECK(locomotion_set_motion(&r,&motion).accepted);r=request();CHECK(locomotion_start(&r).accepted);
+    t.settings.margin_m=.020;r=request();
+    CHECK(locomotion_trial_set_settings(&r,&t.settings,&t.timing).code==LOCO_NOT_ALLOWED);
+    CHECK(config.support.margin_m==.024);
+}
 static void wire_case(const char *fixture)
 {
-    grounded_trial();request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);support_step_app_initialize();
+    grounded_trial();request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);support_step_app_initialize(&config);
     communication_initialize(115200);Serial.capacity=100000;
     const char *commands[]={"{\"version\":1,\"type\":\"request\",\"id\":1,\"module\":\"system\",\"command\":\"get_info\",\"params\":{}}\n",
         "{\"version\":1,\"type\":\"request\",\"id\":2,\"module\":\"system\",\"command\":\"heartbeat\",\"params\":{}}\n",
@@ -206,6 +246,6 @@ int main(int argc,char **argv)
     CHECK(argc>=2);std::string name=argv[1];
     if(name=="geometry") geometry_case();else if(name=="sequence") sequence_case();
     else if(name=="recovery") recovery_case();else if(name=="reject") reject_case();else if(name=="stale") stale_case();
-    else if(name=="wire") wire_case(argc>2 ? argv[2] : "");else if(name=="tuning_wire") tuning_wire_case();else CHECK(false);
+    else if(name=="wire") wire_case(argc>2 ? argv[2] : "");else if(name=="tuning_wire") tuning_wire_case();else if(name=="shared") shared_settings_case();else CHECK(false);
     std::printf("Support %s: %d software checks passed; no physical PWM.\n",name.c_str(),checks);return 0;
 }

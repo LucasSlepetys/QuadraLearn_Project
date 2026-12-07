@@ -51,6 +51,8 @@ static void run_robot(uint64_t duration,int heartbeat=1)
 static void normal_disable(void)
 {
     enqueue("locomotion","disable_pwm");run_robot(100000);
+    //An already-transmitting status frame takes about 300 ms at 115200 baud.
+    for(int n=0;n<40 && normal_state().state!=STATE_DISABLED;n++) run_robot(10000);
     CHECK(normal_state().state==STATE_DISABLED);
     CHECK(bench_output().progress==OUTPUT_COMPLETED);
     for(int n=0;n<12;n++) CHECK(!attached[n]);
@@ -78,7 +80,37 @@ int main(void)
         CHECK(attached[n]);
     }
     enqueue("locomotion","confirm_on_floor");run_robot(20000);
-    CHECK(normal_state().state==STATE_STANDING && !normal_state().ready_for_start);
+    CHECK(normal_state().state==STATE_STANDING && normal_state().ready_for_start);
+#ifdef QUADRALEARN_CRAWL_TEST
+    //Exercise the exact application hook at real UART throughput with fake PWM.
+    Serial.clock_us=&ai_now_us;
+    char run_params[160];snprintf(run_params,sizeof(run_params),
+        "{\"cycles\":1,\"duration_s\":0,\"forward_m_s\":%.9f,\"yaw_rate_rad_s\":0}",settings.crawl.default_forward_m_s);
+    enqueue("crawl_test","run",run_params);run_robot(500000);
+    CHECK(normal_state().start_active);
+    for(int n=0;n<600 && normal_state().state!=STATE_STANDING;n++) {
+        run_robot(100000);
+        CHECK(normal_state().state!=STATE_FAULT_HOLD && normal_state().state!=STATE_FAULT_STOPPING);
+    }
+    CHECK(normal_state().command[CMD_STOP].latest.result==OP_NONE);
+    CHECK(normal_state().crawl.cycle_count==1 && normal_state().crawl.step_count==4);
+    CHECK(normal_state().crawl.all_feet_down && normal_state().start_active);
+    CHECK(normal_state().requested_motion.forward_m_s==0);
+    run_robot(5000000);
+    CHECK(normal_state().state==STATE_STANDING && normal_state().crawl.step_count==4);
+    CHECK(normal_state().command[CMD_STOP].latest.result==OP_NONE);
+    enqueue("locomotion","stop");run_robot(500000);
+    for(int n=0;n<600 && normal_state().command[CMD_STOP].latest.result!=OP_COMPLETED;n++) {
+        run_robot(100000);
+        CHECK(normal_state().state!=STATE_FAULT_HOLD && normal_state().state!=STATE_FAULT_STOPPING);
+    }
+    CHECK(normal_state().command[CMD_STOP].latest.result==OP_COMPLETED);
+    CHECK(!normal_state().start_active && normal_state().crawl.step_count==4);
+    for(int n=0;n<12;n++) CHECK(attached[n]);
+    CHECK(clipped==0);normal_disable();
+    printf("Crawl application / UART / simulated PWM: %d checks passed.\n",checks);
+    return 0;
+#endif
     //Exercise the same production JSON route used by the PC, with failed feedback.
     enqueue("locomotion","set_posture","{\"height_m\":0.1658,\"roll_rad\":0,\"pitch_rad\":0}");
     run_robot(100000);CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS);
