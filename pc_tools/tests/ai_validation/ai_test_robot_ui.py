@@ -168,10 +168,50 @@ class UiTests(unittest.TestCase):
         self.app.apply_posture()
         self.assertEqual(self.app.queued_action, ("set_posture", dict(height_m=.165, roll_rad=0, pitch_rad=0)))
 
-    def test_only_link_fault_allows_fresh_grounded_request(self):
+    def test_attitude_panel_and_retained_sensor_reason(self):
+        self.standing()
+        message = copy.deepcopy(FIXTURE)
+        s = message["status"]
+        s.update(state="STATE_FAULT_HOLD", floor_confirmed=True, prepared=True,
+                 planned_posture_valid=True, pwm_state="PWM_ENABLED", timestamp_us=1000000, update_seq=22,
+                 problem=[dict(code="LOCO_IMU_STALE", severity="FAULT")])
+        self.app.info["attitude_settings"] = dict(kp=[.5,.5], kd_s=[.04,.04], ki_per_s=[0,0],
+            max_imu_age_us=150000, max_correction_rad=[.1,.1], max_rate_rad_s=[.08,.08])
+        s["attitude"]=dict(enabled=True, active=False, recovery_required=True, limited=False,
+            reference_posture=dict(height_m=.16, roll_rad=.02, pitch_rad=0),
+            measured_roll=dict(value_rad=.03, quality="VALID", sampled_at_us=990000),
+            measured_pitch=dict(value_rad=-.01, quality="VALID", sampled_at_us=990000),
+            gyro_quality="VALID", gyro_sampled_at_us=830000, correction_rad=[-.005,.005],
+            p_rad=[-.005,.005], d_rad=[0,0], i_rad=[0,0], limit_flags=[0,0])
+        s["last_fault"]=dict(valid=True, occurred_at_us=1000000, code="LOCO_IMU_STALE",
+            imu=dict(stream="gyro", cause="STALE", sampled_at_us=830000, maximum_age_us=150000))
+        self.app.receive(message)
+        self.assertIn("gyro / STALE", self.app.error.get())
+        self.assertIn("170 ms", self.app.error.get())
+        self.assertIn("150 ms", self.app.error.get())
+        self.assertIn("PAUSED", self.app.attitude_panel.mode.get())
+        row=self.app.attitude_panel.rows.item("roll", "values")
+        self.assertEqual(row[3], "+1.72")
+        self.assertEqual(row[7], "+0.00")
+        self.assertIsNone(self.app.queued_action)
+        self.app.attitude_panel.master.select(self.app.attitude_panel)
+        self.root.geometry("1000x780")
+        self.root.update_idletasks()
+        self.assertGreater(self.app.attitude_panel.canvas.winfo_reqheight(), 50)
+        self.app.refresh_controls()
+        self.assertEqual(str(self.app.apply_button["state"]), "normal")
+        self.app.error.set("No errors.")
+        self.app.receive(message)
+        self.assertIsNone(self.app.queued_action)
+        self.assertEqual(self.app.status["state"], "STATE_FAULT_HOLD")
+
+    def test_only_recoverable_fault_allows_fresh_grounded_request(self):
         self.standing("LOCO_CONTROL_LINK_LOST")
         self.assertEqual(str(self.app.apply_button["state"]), "normal")
-        self.assertIn("fresh valid posture", self.app.progress_text.get())
+        self.assertIn("Apply posture explicitly", self.app.progress_text.get())
+        for code in ("LOCO_IMU_INVALID", "LOCO_IMU_STALE"):
+            self.standing(code)
+            self.assertEqual(str(self.app.apply_button["state"]), "normal")
         self.standing("LOCO_TIMING_ERROR")
         self.assertEqual(str(self.app.apply_button["state"]), "disabled")
         self.assertEqual(str(self.app.disable_button["state"]), "normal")

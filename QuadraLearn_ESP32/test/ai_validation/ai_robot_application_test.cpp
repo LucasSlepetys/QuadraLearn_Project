@@ -15,9 +15,16 @@
 #include "forward_kinematics.h"
 #include "internal/standing_posture.h"
 
+static uint64_t imu_stale_stamp;
 int imu_initialize(const ImuSettings *,const ImuMountGeometry *) { return 1; }
 void imu_update(uint64_t) {}
-void imu_get_snapshot(ImuSnapshot *out) { memset(out,0,sizeof(*out)); }
+void imu_get_snapshot(ImuSnapshot *out)
+{
+    memset(out,0,sizeof(*out));
+    out->roll.quality=out->pitch.quality=out->gyro.quality=MEASUREMENT_VALID;
+    out->roll.sampled_at_us=out->pitch.sampled_at_us=out->gyro.sampled_at_us=imu_stale_stamp ? imu_stale_stamp : ai_now_us;
+    out->reference_epoch=1;
+}
 
 #include "../../src/robot/main.cpp"
 
@@ -94,8 +101,36 @@ int main(void)
     for(int n=0;n<100 && normal_state().command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS;n++) run_robot(100000);
     CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_COMPLETED);
     for(int n=0;n<12;n++) CHECK(attached[n]);
+    //Stale IMU on the actual app path must hold MCPWM, not detach it.
+    imu_stale_stamp=ai_now_us-settings.attitude.max_imu_age_us;
+    run_robot(30000);
+    CHECK(normal_state().state==STATE_FAULT_HOLD && normal_state().last_fault.code==LOCO_IMU_STALE);
+    int stale_writes=writes;
+    imu_stale_stamp=0;run_robot(200000);
+    CHECK(writes==stale_writes && normal_state().state==STATE_FAULT_HOLD);
+    for(int n=0;n<12;n++) CHECK(attached[n]);
+    enqueue("locomotion","set_posture","{\"height_m\":0.1608,\"roll_rad\":0,\"pitch_rad\":0}");
+    run_robot(100000);CHECK(normal_state().state==STATE_STANDING);
+    //115200-baud backpressure: telemetry cannot block acquisition or trigger heartbeat loss.
+    Serial.clock_us=&ai_now_us;
+    run_robot(5000000);
+    CHECK(normal_state().state==STATE_STANDING && normal_state().attitude.active);
+    ControlLinkSnapshot health;request_router_get_link_snapshot(&health);CHECK(health.healthy);
+    Serial.clock_us=NULL;Serial.queued=0;run_robot(100000);
     normal_disable();CHECK(clipped==0);
     voltage[1]=original_voltage;run_robot(120000);
+    //Placement is still recorded if the link was already lost while waiting for the floor.
+    enqueue("locomotion","prepare");run_robot(100000);
+    for(int n=0;n<300 && normal_state().state==STATE_PREPARING;n++) run_robot(100000);
+    CHECK(normal_state().state==STATE_WAITING_FOR_FLOOR);
+    run_robot(1700000,0);
+    CHECK(normal_state().state==STATE_WAITING_FOR_FLOOR);
+    enqueue("locomotion","confirm_on_floor");run_robot(20000,0);
+    CHECK(normal_state().floor_confirmed && normal_state().state==STATE_FAULT_HOLD);
+    CHECK(normal_state().last_fault.code==LOCO_CONTROL_LINK_LOST);
+    enqueue("system","heartbeat");run_robot(100000);
+    CHECK(normal_state().state==STATE_FAULT_HOLD);
+    normal_disable();
     //A stalled application must cancel a LOW pending enable before servicing it.
     enqueue("locomotion","prepare");run_robot(3000);
     CHECK(bench_output().progress==OUTPUT_IN_PROGRESS);

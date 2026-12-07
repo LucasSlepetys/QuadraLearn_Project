@@ -2,12 +2,13 @@
  * Normal posture coordinator: prepare, confirm floor and adjust planted-foot posture.
  * Receives sensor/output snapshots; publishes instructions, never writes hardware.
  * Feedback after capture warns only. Faults hold; only explicit Disable turns PWM off.
- * Walking and IMU correction are intentionally deferred.
+ * Grounded IMU correction follows the clean posture reference; walking is deferred.
  */
 #include "locomotion.h"
 #include "locomotion_settings.h"
 #include "internal/standing_posture.h"
 #include "internal/posture_controller.h"
+#include "internal/attitude_correction.h"
 #include <math.h>
 #include <string.h>
 
@@ -16,6 +17,9 @@ static const LocomotionConfig *config;
 static LocomotionStatus status;
 static JointFeedbackSnapshot feedback_cache;
 static ServoOutputReport output_cache;
+static ImuSnapshot imu_cache;
+static AttitudeCorrection attitude, attitude_candidate;
+static PostureCommand corrected_candidate;
 static JointAngles captured, destination;
 static StandingTransition transition;
 static PostureController posture, posture_candidate;
@@ -55,6 +59,24 @@ static int all_channels(PwmChannelState state)
     return 1;
 }
 
+static void refresh_attitude(void)
+{
+    AttitudeCorrectionStatus *a=&status.attitude;
+    a->enabled=configured && config->attitude.enabled;
+    a->active=a->enabled && status.floor_confirmed && status.state==STATE_STANDING;
+    a->recovery_required=a->enabled && status.floor_confirmed && status.state==STATE_FAULT_HOLD;
+    a->reference_posture=posture.valid ? posture.current : status.requested_posture;
+    a->measured_roll=imu_cache.roll; a->measured_pitch=imu_cache.pitch;
+    a->gyro_quality=imu_cache.gyro.quality; a->gyro_sampled_at_us=imu_cache.gyro.sampled_at_us;
+    a->reference_epoch=imu_cache.reference_epoch; a->limited=false;
+    for (int k=0; k<2; k++) {
+        a->correction_rad[k]=attitude.correction[k]; a->p_rad[k]=attitude.p[k];
+        a->d_rad[k]=attitude.d[k]; a->i_rad[k]=attitude.integral[k];
+        a->limit_flags[k]=attitude.limit_flags[k];
+        a->limited=a->limited || attitude.limit_flags[k]!=0;
+    }
+}
+
 static void refresh_flags(void)
 {
     if (!primed) status.pwm_state = PWM_UNKNOWN;
@@ -63,6 +85,7 @@ static void refresh_flags(void)
     else if (all_channels(CHANNEL_DISABLED)) status.pwm_state = PWM_DISABLED;
     else if (all_channels(CHANNEL_ENABLED)) status.pwm_state = PWM_ENABLED;
     else status.pwm_state = PWM_PARTIAL;
+    refresh_attitude();
     status.start_active = false;
     status.ready_for_start = false;
     memset(status.readiness_reason,0,sizeof(status.readiness_reason));
@@ -99,11 +122,19 @@ static void fault(LocoCode code, uint64_t now_us, int leg=-1, int joint=-1)
     if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
         finish(CMD_SET_POSTURE,OP_FAILED,code);
     posture_controller_hold(&posture);
+    attitude_correction_hold(&attitude,now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
     if (code==LOCO_OUTPUT_ERROR) status.planned_posture_valid = false;
     status.state = STATE_FAULT_HOLD;
     step = PREP_IDLE; waiting_output = disable_requested = 0;
     refresh_flags();
+}
+
+static void imu_fault(LocoCode code, const ImuProblemDetails *details, uint64_t now_us)
+{
+    fault(code,now_us);
+    status.problem[code].imu=*details;
+    status.last_fault.details=status.problem[code];
 }
 
 static void update_feedback_warnings(uint64_t now_us)
@@ -150,7 +181,8 @@ LocoCode locomotion_initialize(const LocomotionConfig *settings, uint32_t boot_i
         && isfinite(config->preparation_min_duration_s) && config->preparation_min_duration_s>0
         && isfinite(config->posture_height_speed_m_s) && config->posture_height_speed_m_s>0
         && isfinite(config->posture_angle_speed_rad_s) && config->posture_angle_speed_rad_s>0
-        && isfinite(config->posture_min_duration_s) && config->posture_min_duration_s>0;
+        && isfinite(config->posture_min_duration_s) && config->posture_min_duration_s>0
+        && attitude_correction_settings_valid(&config->attitude);
     if (configured) {
         status.requested_posture = config->initial_posture;
         for (int l=0; l<LEG_COUNT; l++) {
@@ -162,13 +194,15 @@ LocoCode locomotion_initialize(const LocomotionConfig *settings, uint32_t boot_i
     return configured ? LOCO_OK : LOCO_INVALID_CONFIGURATION;
 }
 
-//A fresh posture may recover a grounded link-only hold, never another active fault.
+//A fresh posture may recover link/IMU holds, never another active fault.
 static int can_recover_posture(void)
 {
     if (status.state!=STATE_FAULT_HOLD || !status.floor_confirmed || !status.prepared
-        || !status.planned_posture_valid || !status.problem[LOCO_CONTROL_LINK_LOST].active) return 0;
+        || !status.planned_posture_valid) return 0;
+    if (!status.problem[LOCO_CONTROL_LINK_LOST].active && !status.problem[LOCO_IMU_INVALID].active
+        && !status.problem[LOCO_IMU_STALE].active) return 0;
     for (int c=0; c<LOCO_CODE_COUNT; c++)
-        if (c!=LOCO_CONTROL_LINK_LOST && status.problem[c].active && status.problem[c].severity==SEVERITY_FAULT) return 0;
+        if (c!=LOCO_CONTROL_LINK_LOST && c!=LOCO_IMU_INVALID && c!=LOCO_IMU_STALE && status.problem[c].active && status.problem[c].severity==SEVERITY_FAULT) return 0;
     return all_channels(CHANNEL_ENABLED) && output_cache.progress!=OUTPUT_FAILED
         && output_cache.progress!=OUTPUT_CANCELLED;
 }
@@ -188,6 +222,12 @@ RequestResult locomotion_set_posture(const RequestContext *request, const Postur
         if (!status.planned_posture_valid || !all_channels(CHANNEL_ENABLED)
             || output_cache.progress==OUTPUT_FAILED || output_cache.progress==OUTPUT_CANCELLED)
             return reply(request,LOCO_PWM_NOT_READY);
+        if (config->attitude.enabled) {
+            ImuProblemDetails details;
+            const uint32_t *epoch=(!recover && attitude.epoch_known) ? &attitude.reference_epoch : NULL;
+            code=attitude_correction_check(&config->attitude,&imu_cache,request->now_us,epoch,&details);
+            if (code!=LOCO_OK) return reply(request,code);
+        }
         PostureController checked = posture;
         r = posture_controller_set_target(&checked,config,goal,request->now_us);
     }
@@ -200,7 +240,13 @@ RequestResult locomotion_set_posture(const RequestContext *request, const Postur
         begin(CMD_SET_POSTURE,request,STAGE_STORED);
         finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
     } else {
-        if (recover) memset(&status.problem[LOCO_CONTROL_LINK_LOST],0,sizeof(ProblemStatus));
+        if (recover) {
+            memset(&status.problem[LOCO_CONTROL_LINK_LOST],0,sizeof(ProblemStatus));
+            memset(&status.problem[LOCO_IMU_INVALID],0,sizeof(ProblemStatus));
+            memset(&status.problem[LOCO_IMU_STALE],0,sizeof(ProblemStatus));
+            attitude_correction_hold(&attitude,request->now_us);
+            attitude.reference_epoch=imu_cache.reference_epoch; attitude.epoch_known=1;
+        }
         status.state = STATE_STANDING;
         begin(CMD_SET_POSTURE,request,STAGE_ADJUSTING_POSTURE);
         //Replan after any earlier batch is acknowledged, from its actual planned reference.
@@ -234,6 +280,8 @@ RequestResult locomotion_prepare(const RequestContext *request)
     r.request_id = request->request_id;
     if (!r.accepted) return r;
     captured = q_s; destination = q_g; captured_valid = 1;
+    memset(&posture,0,sizeof(posture));
+    attitude_correction_initialize(&attitude,request->now_us);
     step = PREP_ENABLE; waiting_output = 0;
     status.prepared = status.floor_confirmed = false; status.state = STATE_PREPARING;
     status.planned_posture_valid = false;
@@ -254,6 +302,13 @@ RequestResult locomotion_confirm_on_floor(const RequestContext *request)
     status.floor_confirmed = true; status.state = STATE_STANDING;
     begin(CMD_CONFIRM_ON_FLOOR,request,STAGE_FINISHED);
     finish(CMD_CONFIRM_ON_FLOOR,OP_COMPLETED,LOCO_OK);
+    attitude_correction_initialize(&attitude,request->now_us); last_target_us=request->now_us;
+    if (config->attitude.enabled) {
+        ImuProblemDetails details;
+        code=attitude_correction_check(&config->attitude,&imu_cache,request->now_us,NULL,&details);
+        if (code!=LOCO_OK) imu_fault(code,&details,request->now_us);
+        else { attitude.reference_epoch=imu_cache.reference_epoch; attitude.epoch_known=1; }
+    }
     refresh_flags();
     return reply(request,LOCO_OK,1);
 }
@@ -271,6 +326,7 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
     if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
         finish(CMD_SET_POSTURE,OP_INTERRUPTED,LOCO_OK);
     posture_controller_hold(&posture);
+    attitude_correction_hold(&attitude,request->now_us);
     posture_goal_pending = posture_output_pending = control_loss_pending = 0;
     step = PREP_IDLE; waiting_output = 0; disable_requested = 1;
     status.prepared = status.floor_confirmed = false; status.state = STATE_DISABLING_PWM;
@@ -313,7 +369,7 @@ void locomotion_notify_control_loss(uint64_t now_us)
 {
     if (initialized && status.state==STATE_PREPARING) fault(LOCO_CONTROL_LINK_LOST,now_us);
     else if (initialized && status.state==STATE_STANDING
-             && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
+             && (config->attitude.enabled || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))
         control_loss_pending = 1; //First account for any batch already applied by ServoOutput.
 }
 
@@ -326,25 +382,58 @@ static void issue(OutputAction action, const JointAngles *targets, uint64_t now_
     waiting_output = 1; awaited_sequence = sequence; sent_at_us = now_us;
 }
 
+//Slow the entire reference/correction step, then validate one complete joint batch.
+static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
+{
+    double dt=(now_us-posture.updated_at_us)*1e-6, scale=1;
+    RequestResult r={}; r.code=LOCO_TIMING_ERROR; r.leg=LEG_NONE; r.joint=JOINT_NONE;
+    if (now_us<=posture.updated_at_us || now_us-posture.updated_at_us>config->max_update_gap_us) return r;
+    for (int n=0; n<12; n++,scale*=0.5) {
+        posture_candidate=posture; attitude_candidate=attitude;
+        JointAngles q;
+        r=posture_controller_sample(&posture_candidate,config,now_us,scale,&q);
+        if (r.code==LOCO_RATE_LIMIT) continue;
+        if (!r.accepted) return r;
+        corrected_candidate=posture_candidate.current;
+        if (config->attitude.enabled) {
+            attitude_correction_update(&attitude_candidate,&config->attitude,&posture_candidate.current,
+                posture_candidate.velocity,&imu_cache,now_us,scale,&corrected_candidate);
+            r=standing_calculate_targets_at_feet(config,&corrected_candidate,posture.foot_bottom_W_m,&q);
+            if (!r.accepted) return r;
+        }
+        int rate_ok=1;
+        for (int l=0; l<LEG_COUNT; l++) for (int j=0; j<JOINT_COUNT; j++) {
+            if (!output_cache.commanded[l][j].available || !isfinite(output_cache.commanded[l][j].q_rad)) {
+                r.accepted=false; r.code=LOCO_OUTPUT_ERROR; return r;
+            }
+            double dq=q.q_rad[l][j]-output_cache.commanded[l][j].q_rad;
+            if (fabs(dq)>config->max_joint_speed_rad_s*dt+1e-12) rate_ok=0;
+        }
+        if (rate_ok) { *out=q; return r; }
+    }
+    r.accepted=false; r.code=LOCO_RATE_LIMIT; return r;
+}
+
 //Advance at most one target batch. Getters and requests never advance this clock.
 void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
                        const ImuSnapshot *imu, const ServoOutputReport *output_report,
                        ServoOutputInstruction *out_instruction)
 {
-    (void)imu; //Acquired by its service; attitude correction belongs to the next stage.
     if (!out_instruction) return;
     memset(out_instruction,0,sizeof(*out_instruction));
     if (!initialized || !feedback || !output_report) return;
     feedback_cache = *feedback; output_cache = *output_report;
+    if (imu) imu_cache=*imu; else memset(&imu_cache,0,sizeof(imu_cache));
     int bad_gap = configured && primed && (now_us<last_update_us || now_us-last_update_us>config->max_update_gap_us);
     last_update_us = now_us; primed = 1;
     status.timestamp_us = now_us; status.update_seq++;
     //An applied batch remains our reference even if loss/timing now interrupts the curve.
     if (posture_output_pending && output_cache.instruction_seq==awaited_sequence
         && output_cache.progress==OUTPUT_COMPLETED && all_channels(CHANNEL_ENABLED)) {
-        posture = posture_candidate; posture_output_pending = waiting_output = 0;
-        status.planned_posture = posture.current; status.planned_posture_valid = true;
-        if (!posture.active && !posture_goal_pending && !control_loss_pending && !bad_gap)
+        posture = posture_candidate; attitude=attitude_candidate; posture_output_pending = waiting_output = 0;
+        status.planned_posture = corrected_candidate; status.planned_posture_valid = true;
+        if (!posture.active && !posture_goal_pending && !control_loss_pending && !bad_gap
+            && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
             finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
     }
     refresh_flags(); update_feedback_warnings(now_us);
@@ -353,9 +442,16 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
         && (!all_channels(CHANNEL_ENABLED) || output_cache.progress==OUTPUT_FAILED))
         fault(LOCO_OUTPUT_ERROR,now_us,output_cache.result.leg,output_cache.result.joint);
     if (configured && bad_gap && (status.state==STATE_PREPARING
-        || (status.state==STATE_STANDING && status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)))
+        || (status.state==STATE_STANDING && (config->attitude.enabled
+            || status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS))))
         fault(LOCO_TIMING_ERROR,now_us);
     if (control_loss_pending) fault(LOCO_CONTROL_LINK_LOST,now_us);
+    if (configured && config->attitude.enabled && status.state==STATE_STANDING && status.floor_confirmed) {
+        ImuProblemDetails details;
+        const uint32_t *epoch=attitude.epoch_known ? &attitude.reference_epoch : NULL;
+        LocoCode code=attitude_correction_check(&config->attitude,&imu_cache,now_us,epoch,&details);
+        if (code!=LOCO_OK) imu_fault(code,&details,now_us);
+    }
     if (disable_requested) {
         disable_requested = 0;
         issue(OUTPUT_DISABLE_PWM,NULL,now_us,out_instruction);
@@ -396,13 +492,13 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
             RequestResult r = posture_controller_set_target(&posture,config,&status.requested_posture,now_us);
             if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
             posture_goal_pending = 0; last_target_us = now_us;
+            attitude_correction_hold(&attitude,now_us);
             if (!posture.active) finish(CMD_SET_POSTURE,OP_COMPLETED,LOCO_OK);
             refresh_flags(); return;
         }
-        if (!posture.active || now_us-last_target_us<config->control_period_us) return;
-        posture_candidate = posture;
+        if ((!posture.active && !config->attitude.enabled) || now_us-last_target_us<config->control_period_us) return;
         JointAngles q;
-        RequestResult r = posture_controller_update(&posture_candidate,config,now_us,&q);
+        RequestResult r = grounded_candidate(now_us,&q);
         if (!r.accepted) { fault(r.code,now_us,r.leg,r.joint); return; }
         issue(OUTPUT_SET_TARGETS,&q,now_us,out_instruction);
         posture_output_pending = 1; last_target_us = now_us;

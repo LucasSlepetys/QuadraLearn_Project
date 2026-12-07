@@ -1,6 +1,6 @@
 # AI VALIDATION ONLY: optional/removable simulated preparation and protocol checks.
 # No upload, serial connection or physical PWM. Uses installed calibration/geometry.
-param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='')
+param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='', [string]$AttitudeFixturePath='')
 $ErrorActionPreference='Stop'
 $firmwareRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $libRoot=Join-Path $firmwareRoot 'lib'
@@ -12,7 +12,7 @@ Get-ChildItem -LiteralPath $libRoot -Directory | ForEach-Object {
 }
 $sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
-    'Locomotion\src\internal\posture_controller.cpp',
+    'Locomotion\src\internal\posture_controller.cpp','Locomotion\src\internal\attitude_correction.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
     'Kinematics\src\inverse_kinematics.cpp','Kinematics\src\forward_kinematics.cpp',
@@ -40,6 +40,14 @@ try {
     foreach($case in @('geometry','recovery','faults','wire')) {
         & $groundedBinary $case
         if($LASTEXITCODE -ne 0) { throw "AI grounded posture test failed: $case" }
+    }
+    $attitudeSources=@((Join-Path $PSScriptRoot 'ai_attitude_test.cpp'))+$sources[1..($sources.Length-1)]
+    $attitudeBinary=Join-Path $out 'attitude.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @attitudeSources '-o' $attitudeBinary
+    if($LASTEXITCODE -ne 0) { throw 'AI attitude build failed.' }
+    foreach($case in @('math','inputs','continuous','stale','invalid','link_timing','rates_limits','corrected_limits')) {
+        & $attitudeBinary $case $AttitudeFixturePath
+        if($LASTEXITCODE -ne 0) { throw "AI attitude test failed: $case" }
     }
     #Exercise the actual application and PWM service, using existing fake hardware.
     $appIncludes=$includes+@('-I',(Join-Path $PSScriptRoot 'pwm_mocks'),'-I',(Join-Path $firmwareRoot 'src\bench'))

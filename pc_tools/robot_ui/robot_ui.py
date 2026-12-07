@@ -1,6 +1,6 @@
 """Normal robot controls: preparation, grounded posture and explicit disable.
 Uses the production JSON contract that the Raspberry Pi will use later.
-Walking and IMU correction are not implemented yet.
+Grounded IMU correction is active after floor confirmation; walking comes later.
 """
 
 # & "C:\Users\lucas\miniconda3\envs\quadruped\python.exe" "C:\Users\lucas\Desktop\QuadraLearn Project\pc_tools\robot_ui\robot_ui.py"
@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 
 from robot_link import RobotLink, list_ports
+from attitude_panel import AttitudePanel, fault_message
 
 
 def posture_from_entries(height_mm, roll_deg, pitch_deg):
@@ -69,7 +70,8 @@ class RobotApp:
         self.error = tk.StringVar(value="No errors.")
         self.result = tk.StringVar()
         root.title("QuadraLearn - normal robot posture")
-        root.geometry("1000x780")
+        root.geometry("1000x920")
+        root.minsize(940, 720)
         outer = ttk.Frame(root, padding=14)
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="Robot preparation and posture", font=("Segoe UI", 18, "bold")).pack(anchor="w")
@@ -110,7 +112,18 @@ class RobotApp:
         ttk.Label(outer, textvariable=self.state_text, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(12, 4))
         ttk.Label(outer, textvariable=self.progress_text, wraplength=950).pack(anchor="w")
         ttk.Label(outer, textvariable=self.result, wraplength=950).pack(anchor="w", pady=6)
-        self.operations = ttk.Treeview(outer, columns=("operation", "id", "result", "stage"), show="headings", height=4)
+        ttk.Button(outer, text="Export observation...", command=self.export).pack(side="bottom", anchor="w", pady=6)
+        errors = ttk.LabelFrame(outer, text="Last error — retained until cleared", padding=8)
+        errors.pack(side="bottom", fill="x", pady=4)
+        ttk.Label(errors, textvariable=self.error, foreground="#b00020", wraplength=820).pack(side="left", fill="x", expand=True)
+        ttk.Button(errors, text="Clear display", command=lambda: self.error.set("No errors.")).pack(side="right")
+        tabs = ttk.Notebook(outer)
+        tabs.pack(fill="both", expand=True, pady=5)
+        overview = ttk.Frame(tabs, padding=5)
+        self.attitude_panel = AttitudePanel(tabs)
+        tabs.add(overview, text="Operations")
+        tabs.add(self.attitude_panel, text="Attitude correction")
+        self.operations = ttk.Treeview(overview, columns=("operation", "id", "result", "stage"), show="headings", height=4)
         for key, label, width in (("operation", "Operation", 200), ("id", "Request ID", 95),
                                   ("result", "Result", 190), ("stage", "Stage", 320)):
             self.operations.heading(key, text=label)
@@ -118,14 +131,9 @@ class RobotApp:
         for command in ("set_posture", "prepare", "confirm_on_floor", "disable_pwm"):
             self.operations.insert("", "end", iid=command, values=(command, "--", "OP_NONE", "--"))
         self.operations.pack(fill="x", pady=8)
-        ttk.Label(outer, textvariable=self.warning, foreground="#9b5700", wraplength=950).pack(anchor="w")
-        ttk.Label(outer, text="Grounded posture keeps planned feet fixed. Walking and IMU correction come later.",
+        ttk.Label(overview, textvariable=self.warning, foreground="#9b5700", wraplength=950).pack(anchor="w")
+        ttk.Label(overview, text="After On the floor, IMU correction stays active. Walking comes later. See the Attitude correction tab.",
                   wraplength=950).pack(anchor="w", pady=8)
-        errors = ttk.LabelFrame(outer, text="Last error — retained until cleared", padding=8)
-        errors.pack(fill="x")
-        ttk.Label(errors, textvariable=self.error, foreground="#b00020", wraplength=820).pack(side="left", fill="x", expand=True)
-        ttk.Button(errors, text="Clear display", command=lambda: self.error.set("No errors.")).pack(side="right")
-        ttk.Button(outer, text="Export observation...", command=self.export).pack(anchor="w", pady=10)
         self.refresh_ports()
         self.refresh_controls()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -260,14 +268,14 @@ class RobotApp:
             if s["state"] == "STATE_WAITING_FOR_FLOOR":
                 self.progress_text.set("Preparation completed and holding. Check the physical pose, place on the floor, then click On the floor.")
             elif s["state"] == "STATE_FAULT_HOLD":
-                self.progress_text.set("Link interrupted: holding. Apply a fresh valid posture to continue."
-                                       if self.link_only_hold(s) else
+                self.progress_text.set("Paused: holding all targets. Restore IMU/link health, then Apply posture explicitly to continue."
+                                       if self.recoverable_hold(s) else
                                        "Interrupted: holding last valid targets. Inspect the error; support → Disable PWM → fresh Prepare.")
             elif s["floor_confirmed"]:
                 self.supported.set(False)
                 op = s.get("command", {}).get("set_posture", {}).get("latest", {})
                 self.progress_text.set(f"Grounded posture: {op.get('result', 'OP_NONE')} / {op.get('stage', '--')}. "
-                                       "Apply height / roll / pitch; Start remains off. No IMU correction yet.")
+                                       "Apply height / roll / pitch; Start remains off. IMU correction continues after the planned move finishes.")
             else:
                 op = s.get("command", {}).get("prepare", {}).get("latest", {})
                 self.progress_text.set(f"Preparation: {op.get('result', 'OP_NONE')} / {op.get('stage', '--')}")
@@ -277,14 +285,17 @@ class RobotApp:
                 identity = (self.boot_id, fault.get("occurred_at_us"), fault.get("code"))
                 if identity != self.fault_seen:
                     self.fault_seen = identity
-                    self.error.set(f"{fault['code']} — see the current state and recovery instruction.")
+                    self.error.set(fault_message(fault))
+
+        self.attitude_panel.update_status(self.status or {}, self.info)
 
     @staticmethod
-    def link_only_hold(status):
+    def recoverable_hold(status):
         faults = [p["code"] for p in status.get("problem", []) if p.get("severity") == "FAULT"]
         return (status.get("state") == "STATE_FAULT_HOLD" and status.get("floor_confirmed")
                 and status.get("prepared") and status.get("planned_posture_valid")
-                and status.get("pwm_state") == "PWM_ENABLED" and faults == ["LOCO_CONTROL_LINK_LOST"])
+                and status.get("pwm_state") == "PWM_ENABLED" and bool(faults)
+                and all(code in ("LOCO_CONTROL_LINK_LOST", "LOCO_IMU_INVALID", "LOCO_IMU_STALE") for code in faults))
 
     def refresh_controls(self):
         connected = self.link.connected
@@ -297,7 +308,7 @@ class RobotApp:
         off = self.status.get("pwm_state") == "PWM_DISABLED" if self.status else False
         grounded = bool(self.status and self.info and self.info.get("grounded_posture_available")
                         and self.status.get("floor_confirmed") and not self.status.get("start_active")
-                        and (state == "STATE_STANDING" or self.link_only_hold(self.status)))
+                        and (state == "STATE_STANDING" or self.recoverable_hold(self.status)))
         for button, allowed in ((self.apply_button, available and (state == "STATE_DISABLED" or grounded)),
                                 (self.prepare_button, available and state == "STATE_DISABLED" and off and self.supported.get()),
                                 (self.floor_button, available and state == "STATE_WAITING_FOR_FLOOR"),
@@ -326,7 +337,7 @@ class RobotApp:
         self.root.after(20, self.tick)
 
     def export(self):
-        filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile="robot_preparation_observation.json",
+        filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile="robot_attitude_observation.json",
                                               filetypes=[("JSON", "*.json")])
         if filename:
             with open(filename, "w", encoding="utf-8") as file:

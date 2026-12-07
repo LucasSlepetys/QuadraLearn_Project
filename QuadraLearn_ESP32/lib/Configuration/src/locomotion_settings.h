@@ -8,6 +8,14 @@
 #include "servo_configuration.h"
 #include "locomotion_types.h"
 
+/** Roll/pitch correction limits; angles/rates use radians internally. Diagram: 20D. */
+typedef struct {
+    bool enabled; /**< Off only for explicit open-loop comparisons. */
+    double kp[2], kd_s[2], ki_per_s[2]; /**< Roll, pitch; I starts at zero. */
+    double max_correction_rad[2], max_rate_rad_s[2], max_integral_rad[2];
+    uint64_t max_imu_age_us; /**< Each required orientation/gyro measurement. */
+} AttitudeCorrectionSettings;
+
 /** Keep this record and its referenced configuration alive while Locomotion runs. */
 typedef struct LocomotionConfig {
     const RobotGeometry *geometry;
@@ -22,6 +30,7 @@ typedef struct LocomotionConfig {
     double posture_height_speed_m_s;
     double posture_angle_speed_rad_s;
     double posture_min_duration_s;
+    AttitudeCorrectionSettings attitude; /**< Grounded correction; no new sensor service. */
 } LocomotionConfig;
 
 #ifdef __cplusplus

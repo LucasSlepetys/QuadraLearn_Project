@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "communication_settings.h"
+struct LocomotionConfig;
 
 typedef struct {
     bool heartbeat_seen;
@@ -18,7 +19,7 @@ typedef struct {
 extern "C" {
 #endif
 /** Initialize once after transport and Locomotion; retain settings for the runtime. */
-void request_router_initialize(const CommunicationSettings *settings);
+void request_router_initialize(const CommunicationSettings *settings, const struct LocomotionConfig *locomotion_settings);
 /** Parse at most one available request; retain replies and schedule cached status. */
 void request_router_update(uint64_t now_us);
 /** Copy cached health; no UART reading, timestamp refresh or flag clearing. */

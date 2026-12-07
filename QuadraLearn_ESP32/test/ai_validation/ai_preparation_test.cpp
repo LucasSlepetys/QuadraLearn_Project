@@ -37,10 +37,14 @@ static void fresh(void)
 {
     for(int l=0;l<4;l++) for(int j=0;j<3;j++) feedback.joint[l][j].sampled_at_us=now_us;
 }
+#ifndef AI_TEST_ATTITUDE
+#define AI_TEST_ATTITUDE 0
+#endif
 static void setup(void)
 {
     CHECK(servo_configuration_prepare(&installed)==12);
     locomotion_settings_prepare(&config,&installed);
+    config.attitude.enabled=AI_TEST_ATTITUDE!=0; //Keep existing open-loop regression cases separate.
     for(int l=0;l<4;l++) for(int j=0;j<3;j++) {
         const ServoJointLimits *v=&installed.joint[l][j].limits;
         CHECK(v->available);
@@ -233,7 +237,7 @@ static std::string wire(int id,const char *module,const char *command,const char
 }
 static void protocol_case(const char *fixture)
 {
-    setup();communication_initialize(115200);request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS);
+    setup();communication_initialize(115200);request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);
     expect("{broken","COMM_BAD_JSON",0);
     expect("{\"version\":2,\"type\":\"request\",\"id\":1,\"module\":\"locomotion\",\"command\":\"prepare\",\"params\":{}}","COMM_UNSUPPORTED_VERSION",0);
     expect("{\"version\":1,\"type\":\"request\",\"id\":1,\"id\":2,\"module\":\"locomotion\",\"command\":\"prepare\",\"params\":{}}","COMM_BAD_REQUEST",0);

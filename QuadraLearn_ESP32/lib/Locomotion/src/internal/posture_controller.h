@@ -22,6 +22,9 @@ RequestResult posture_controller_set_target(PostureController *state,
 //Advance one checked candidate; a rejection leaves state and output unchanged.
 RequestResult posture_controller_update(PostureController *state,
     const LocomotionConfig *config, uint64_t now_us, JointAngles *out);
+//Evaluate once with common progress scaling; caller may retry a smaller step.
+RequestResult posture_controller_sample(PostureController *state,
+    const LocomotionConfig *config, uint64_t now_us, double progress_scale, JointAngles *out);
 //Freeze the planned pose; this never disables PWM.
 void posture_controller_hold(PostureController *state);
 #endif

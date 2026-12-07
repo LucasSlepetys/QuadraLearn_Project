@@ -89,7 +89,7 @@ typedef enum {
     LOCO_OUTPUT_ERROR,          /**< The output service reported a failure. */
     LOCO_TIMING_ERROR,          /**< Movement timing cannot be progressed as required. */
     LOCO_CONTROL_LINK_LOST,     /**< Remote movement interrupted; explicit recovery required. */
-    LOCO_STAGE_UNAVAILABLE,     /**< Walking/IMU correction are not implemented yet. */
+    LOCO_STAGE_UNAVAILABLE,     /**< Walking is not implemented yet. */
     LOCO_CODE_COUNT            /**< Number of code slots; not a reported result. */
 } LocoCode;
 
@@ -188,6 +188,20 @@ typedef enum {
     RESPONSE_HOLDING_TARGETS  /**< Hold the last valid targets. */
 } ProblemResponse;
 
+/** Required IMU stream and precise failure; no automatic PWM shutdown. */
+typedef enum { IMU_STREAM_NONE, IMU_STREAM_ROLL, IMU_STREAM_PITCH,
+               IMU_STREAM_GYRO, IMU_STREAM_REFERENCE } ImuProblemStream;
+typedef enum { IMU_CAUSE_NONE, IMU_CAUSE_UNAVAILABLE, IMU_CAUSE_INVALID,
+    IMU_CAUSE_NONFINITE, IMU_CAUSE_FUTURE_TIME, IMU_CAUSE_STALE,
+    IMU_CAUSE_REFERENCE_CHANGED, IMU_CAUSE_EULER_SINGULARITY } ImuProblemCause;
+typedef struct {
+    ImuProblemStream stream;
+    ImuProblemCause cause; /**< NONE means the other fields do not apply. */
+    MeasurementQuality quality;
+    uint64_t sampled_at_us, maximum_age_us;
+    uint32_t reference_epoch, expected_epoch;
+} ImuProblemDetails;
+
 /**
  * @brief One problem entry; its array index supplies the LocoCode.
  * Multiple legs/joints can be identified. No location flags means a whole-system
@@ -199,6 +213,7 @@ typedef struct {
     ProblemSeverity severity; /**< Warning or fault. */
     ProblemResponse response; /**< Response actually being performed. */
     bool operator_required;  /**< Operator intervention is required. */
+    ImuProblemDetails imu; /**< Details at detection; fresh data does not clear a fault. */
     bool affected_leg[LEG_COUNT];                 /**< Affected leg flags. */
     bool affected_joint[LEG_COUNT][JOINT_COUNT];   /**< Affected joint flags. */
 } ProblemStatus;
@@ -259,6 +274,21 @@ typedef struct {
     uint32_t transition_count; /**< Accumulated planned phase transitions within this boot. */
 } LegPhaseStatus;
 
+/** Correction bound bits, per roll/pitch axis; LIMITED is not itself a fault. */
+typedef enum { ATTITUDE_ANGLE_LIMIT=1, ATTITUDE_RATE_LIMIT=2,
+               ATTITUDE_INTEGRAL_LIMIT=4, ATTITUDE_JOINT_RATE_LIMIT=8 } AttitudeLimit;
+/** Grounded controller diagnostics. P/D/I are pre-limit; correction is acknowledged. */
+typedef struct {
+    bool enabled, active, limited, recovery_required;
+    PostureCommand reference_posture; /**< Clean moving reference, before correction. */
+    AngleMeasurement measured_roll, measured_pitch; /**< Robot frame, with original metadata. */
+    MeasurementQuality gyro_quality;
+    uint64_t gyro_sampled_at_us;
+    uint32_t reference_epoch;
+    double correction_rad[2], p_rad[2], d_rad[2], i_rad[2]; /**< Roll, pitch. */
+    unsigned limit_flags[2]; /**< Bitwise AttitudeLimit values. */
+} AttitudeCorrectionStatus;
+
 /**
  * @brief Coherent public snapshot copied by locomotion_get_status.
  * Locomotion publishes this record; callers may read/modify their own copies only.
@@ -280,6 +310,7 @@ typedef struct {
     PostureCommand requested_posture; /**< Latest accepted base posture, not IMU readings. */
     PostureCommand planned_posture; /**< Geometric posture of the last acknowledged target batch. */
     bool planned_posture_valid; /**< False during preparation, after disable or output failure. */
+    AttitudeCorrectionStatus attitude; /**< Correction never changes requested_posture. */
     Gait gait;                /**< Latest accepted gait selection. */
     MotionCommand requested_motion; /**< Latest accepted forward/yaw pair. */
     MotionCommand applied_motion;   /**< Current planned pair after smoothing/start-stop handling. */

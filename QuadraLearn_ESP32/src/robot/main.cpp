@@ -2,7 +2,7 @@
  * Normal robot application: services, preparation and grounded posture requests.
  * One loop owns calls and time; Communication never advances the movement itself.
  * Only Locomotion instructions reach ServoOutput. Existing bench builds stay separate.
- * Grounded posture keeps planned feet fixed; no walking or IMU correction yet.
+ * Grounded PID uses the shared IMU snapshot; walking is not implemented yet.
  */
 #include <Arduino.h>
 #include "esp_timer.h"
@@ -37,7 +37,7 @@ void setup(void)
     servo_output_get_report(&output);
     ServoOutputInstruction instruction;
     locomotion_update((uint64_t)esp_timer_get_time(),&feedback,&imu,&output,&instruction);
-    request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS);
+    request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&settings);
 }
 
 void loop(void)
@@ -54,6 +54,8 @@ void loop(void)
         servo_output_cancel_pending_enable();
         locomotion_notify_control_loss(now_us);
     }
+    //Floor confirmation cannot start correction on an already-lost remote link.
+    if (!link.healthy) locomotion_notify_control_loss(now_us);
     servo_feedback_get_snapshot(&feedback);
     imu_get_snapshot(&imu);
     servo_output_get_report(&output);

@@ -72,20 +72,19 @@ RequestResult posture_controller_set_target(PostureController *state,
     return r;
 }
 
-RequestResult posture_controller_update(PostureController *state,
-    const LocomotionConfig *config, uint64_t now_us, JointAngles *out)
+RequestResult posture_controller_sample(PostureController *state,
+    const LocomotionConfig *config, uint64_t now_us, double progress_scale, JointAngles *out)
 {
     if (!state || !state->valid || !out || !settings_valid(config)) return result(LOCO_INVALID_CONFIGURATION);
-    if (!state->active) { *out=state->targets; return result(LOCO_OK); }
+    if (!state->active) { state->updated_at_us=now_us; *out=state->targets; return result(LOCO_OK); }
     if (now_us<=state->updated_at_us || now_us-state->updated_at_us>config->max_update_gap_us)
         return result(LOCO_TIMING_ERROR);
     double dt = (now_us-state->updated_at_us)*1e-6;
     double T = state->duration_s, x_s[3]; values(&state->current,x_s);
     double v_max[3] = {config->posture_height_speed_m_s,
         config->posture_angle_speed_rad_s,config->posture_angle_speed_rad_s};
-    double step = dt;
-    //Bounded work: reduce common curve progress only when a rate cap requires it.
-    for (int attempt=0; attempt<12; attempt++,step*=0.5) {
+    double step = dt*progress_scale;
+    {
         double t = fmin(T,state->elapsed_s+step), u = t/T, x[3], v[3];
         double scale = (t-state->elapsed_s)/dt;
         for (int k=0; k<3; k++) {
@@ -105,10 +104,20 @@ RequestResult posture_controller_update(PostureController *state,
             double dq = q.q_rad[l][j]-state->targets.q_rad[l][j];
             if (fabs(dq)>config->max_joint_speed_rad_s*dt+1e-12) rate_ok = 0;
         }
-        if (!rate_ok) continue;
+        if (!rate_ok) return result(LOCO_RATE_LIMIT);
         state->current=pose; state->targets=q; state->elapsed_s=t; state->updated_at_us=now_us;
         memcpy(state->velocity,v,sizeof(v)); state->active=t<T;
         *out=q; return r;
+    }
+}
+
+RequestResult posture_controller_update(PostureController *state,
+    const LocomotionConfig *config, uint64_t now_us, JointAngles *out)
+{
+    double scale=1;
+    for (int n=0; n<12; n++,scale*=0.5) {
+        RequestResult r=posture_controller_sample(state,config,now_us,scale,out);
+        if (r.code!=LOCO_RATE_LIMIT) return r;
     }
     return result(LOCO_RATE_LIMIT);
 }

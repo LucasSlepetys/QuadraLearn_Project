@@ -146,7 +146,7 @@ static void grounded_faults_case(void)
 }
 static void grounded_wire_case(void)
 {
-    floor_pose();communication_initialize(115200);request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS);
+    floor_pose();communication_initialize(115200);request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);
     const char *params="{\"height_m\":0.1658,\"roll_rad\":0,\"pitch_rad\":0}";
     expect(wire(1,"locomotion","set_posture",params).c_str(),"LOCO_CONTROL_LINK_LOST",0);tick();
     expect(wire(2,"system","heartbeat").c_str(),"COMM_OK",1);tick();

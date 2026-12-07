@@ -7,12 +7,14 @@
 #include "request_router.h"
 #include "communication.h"
 #include "internal/locomotion_protocol.h"
+#include "locomotion_settings.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 static const CommunicationSettings *config;
 static ControlLinkSnapshot link;
+static const LocomotionConfig *locomotion_config;
 static char pending_reply[COMMUNICATION_TX_CAPACITY];
 static int reply_pending;
 static uint64_t last_status_us;
@@ -62,7 +64,7 @@ static cJSON *system_reply(uint32_t id, const char *command)
     if (same(command,"get_info")) {
         cJSON *info = cJSON_AddObjectToObject(o,"info");
         cJSON_AddStringToObject(info,"application","robot_preparation");
-        cJSON_AddStringToObject(info,"stage","preparation_and_grounded_posture");
+        cJSON_AddStringToObject(info,"stage","grounded_posture_and_imu_correction");
         cJSON_AddBoolToObject(info,"grounded_posture_available",1);
         cJSON_AddNumberToObject(info,"baud_rate",config->baud_rate);
         cJSON_AddNumberToObject(info,"heartbeat_interval_us",(double)config->heartbeat_interval_us);
@@ -71,7 +73,18 @@ static cJSON *system_reply(uint32_t id, const char *command)
         cJSON_AddStringToObject(info,"heartbeat_module","system");
         cJSON_AddStringToObject(info,"heartbeat_command","heartbeat");
         cJSON_AddBoolToObject(info,"walking_available",0);
-        cJSON_AddBoolToObject(info,"imu_correction_available",0);
+        cJSON_AddBoolToObject(info,"imu_correction_available",1);
+        if (locomotion_config) {
+            const AttitudeCorrectionSettings *s=&locomotion_config->attitude;
+            cJSON *a=cJSON_AddObjectToObject(info,"attitude_settings");
+            cJSON_AddBoolToObject(a,"enabled",s->enabled);
+            cJSON_AddNumberToObject(a,"max_imu_age_us",(double)s->max_imu_age_us);
+            cJSON_AddNumberToObject(a,"control_period_us",(double)locomotion_config->control_period_us);
+            cJSON_AddNumberToObject(a,"max_joint_speed_rad_s",locomotion_config->max_joint_speed_rad_s);
+            const char *keys[]={"kp","kd_s","ki_per_s","max_correction_rad","max_rate_rad_s","max_integral_rad"};
+            const double *values[]={s->kp,s->kd_s,s->ki_per_s,s->max_correction_rad,s->max_rate_rad_s,s->max_integral_rad};
+            for (int n=0; n<6; n++) cJSON_AddItemToObject(a,keys[n],cJSON_CreateDoubleArray(values[n],2));
+        }
     }
     return o;
 }
@@ -116,9 +129,9 @@ static void dispatch(const char *line, uint64_t now_us)
     cJSON_Delete(message);
 }
 
-void request_router_initialize(const CommunicationSettings *settings)
+void request_router_initialize(const CommunicationSettings *settings, const LocomotionConfig *locomotion_settings)
 {
-    config = settings;
+    config = settings; locomotion_config=locomotion_settings;
     if (!config || !config->heartbeat_interval_us || config->heartbeat_timeout_us<=config->heartbeat_interval_us
         || !config->status_period_us) config = NULL;
     memset(&link,0,sizeof(link)); reply_pending = 0; last_status_us = 0;

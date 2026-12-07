@@ -83,6 +83,58 @@ static void write_operation(cJSON *parent, const char *key, const OperationRecor
     cJSON_AddStringToObject(o,"stage",safe_name(op->stage,stages,9));
     cJSON_AddStringToObject(o,"code",locomotion_protocol_code_name(op->code));
 }
+//Wire strings are stable; enum integers stay private to C/C++ callers.
+static const char *quality_name(MeasurementQuality quality)
+{
+    static const char *const names[]={"UNAVAILABLE","VALID","READ_ERROR","CONVERSION_ERROR","INVALID_VALUE"};
+    return safe_name(quality,names,5);
+}
+static void angle(cJSON *o, const char *key, double value)
+{ number(o,key,isfinite(value) ? round(value*1e6)/1e6 : value); }
+static void measurement(cJSON *o, const char *key, const AngleMeasurement *m)
+{
+    cJSON *item=cJSON_AddObjectToObject(o,key);
+    angle(item,"value_rad",m->value_rad);
+    cJSON_AddStringToObject(item,"quality",quality_name(m->quality));
+    number(item,"sampled_at_us",(double)m->sampled_at_us);
+}
+static void pair(cJSON *o, const char *key, const double values[2])
+{
+    cJSON *a=cJSON_AddArrayToObject(o,key);
+    for (int k=0; k<2; k++) cJSON_AddItemToArray(a,isfinite(values[k])
+        ? cJSON_CreateNumber(round(values[k]*1e6)/1e6) : cJSON_CreateNull());
+}
+static void write_imu_problem(cJSON *o, const ImuProblemDetails *d)
+{
+    if (d->cause==IMU_CAUSE_NONE) return;
+    static const char *const streams[]={"NONE","roll","pitch","gyro","reference"};
+    static const char *const causes[]={"NONE","UNAVAILABLE","INVALID","NONFINITE","FUTURE_TIME",
+        "STALE","REFERENCE_CHANGED","EULER_SINGULARITY"};
+    cJSON *item=cJSON_AddObjectToObject(o,"imu");
+    cJSON_AddStringToObject(item,"stream",safe_name(d->stream,streams,5));
+    cJSON_AddStringToObject(item,"cause",safe_name(d->cause,causes,8));
+    cJSON_AddStringToObject(item,"quality",quality_name(d->quality));
+    number(item,"sampled_at_us",(double)d->sampled_at_us);
+    number(item,"maximum_age_us",(double)d->maximum_age_us);
+    number(item,"reference_epoch",d->reference_epoch); number(item,"expected_epoch",d->expected_epoch);
+}
+static void write_attitude(cJSON *o, const AttitudeCorrectionStatus *a)
+{
+    cJSON *item=cJSON_AddObjectToObject(o,"attitude");
+    cJSON_AddBoolToObject(item,"enabled",a->enabled); cJSON_AddBoolToObject(item,"active",a->active);
+    cJSON_AddBoolToObject(item,"limited",a->limited); cJSON_AddBoolToObject(item,"recovery_required",a->recovery_required);
+    cJSON *ref=cJSON_AddObjectToObject(item,"reference_posture");
+    angle(ref,"height_m",a->reference_posture.height_m); angle(ref,"roll_rad",a->reference_posture.roll_rad);
+    angle(ref,"pitch_rad",a->reference_posture.pitch_rad);
+    measurement(item,"measured_roll",&a->measured_roll); measurement(item,"measured_pitch",&a->measured_pitch);
+    cJSON_AddStringToObject(item,"gyro_quality",quality_name(a->gyro_quality));
+    number(item,"gyro_sampled_at_us",(double)a->gyro_sampled_at_us); number(item,"reference_epoch",a->reference_epoch);
+    pair(item,"correction_rad",a->correction_rad); pair(item,"p_rad",a->p_rad);
+    pair(item,"d_rad",a->d_rad); pair(item,"i_rad",a->i_rad);
+    cJSON *flags=cJSON_AddArrayToObject(item,"limit_flags");
+    for (int k=0; k<2; k++) cJSON_AddItemToArray(flags,cJSON_CreateNumber(a->limit_flags[k]));
+}
+
 static void write_problem(cJSON *o, LocoCode code, const ProblemStatus *p)
 {
     static const char *const responses[] = {"RESPONSE_NONE","RESPONSE_CONTINUING","RESPONSE_LANDING_TO_HOLD","RESPONSE_HOLDING_TARGETS"};
@@ -90,6 +142,7 @@ static void write_problem(cJSON *o, LocoCode code, const ProblemStatus *p)
     cJSON_AddStringToObject(o,"severity",p->severity==SEVERITY_FAULT ? "FAULT" : "WARNING");
     cJSON_AddStringToObject(o,"response",safe_name(p->response,responses,4));
     cJSON_AddBoolToObject(o,"operator_required",p->operator_required);
+    write_imu_problem(o,&p->imu);
     cJSON *legs = cJSON_AddArrayToObject(o,"affected_leg");
     cJSON *joints = cJSON_AddArrayToObject(o,"affected_joint");
     for (int l=0; l<LEG_COUNT; l++) {
@@ -127,6 +180,7 @@ cJSON *locomotion_protocol_write_status(void)
     number(planned,"height_m",s.planned_posture.height_m);
     number(planned,"roll_rad",s.planned_posture.roll_rad);
     number(planned,"pitch_rad",s.planned_posture.pitch_rad);
+    write_attitude(o,&s.attitude);
     cJSON_AddStringToObject(o,"gait",s.gait==GAIT_TROT ? "trot" : "crawl");
     cJSON *requested = cJSON_AddObjectToObject(o,"requested_motion"), *applied = cJSON_AddObjectToObject(o,"applied_motion");
     number(requested,"forward_m_s",s.requested_motion.forward_m_s); number(requested,"yaw_rate_rad_s",s.requested_motion.yaw_rate_rad_s);

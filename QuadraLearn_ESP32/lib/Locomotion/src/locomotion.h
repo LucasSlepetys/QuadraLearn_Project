@@ -1,7 +1,7 @@
 /**
  * @file locomotion.h
  * @brief Public C-style locomotion interface: nine caller operations and application hooks.
- * Preparation and grounded posture changes are implemented. Walking/IMU correction are deferred.
+ * Preparation, grounded posture and IMU correction are implemented. Walking is deferred.
  * Deferred calls return LOCO_STAGE_UNAVAILABLE; full future contracts remain below.
  * The application serializes all calls; this interface does not promise concurrent callers.
  * Input records are consumed/copied during calls. Configuration remains available for runtime.
@@ -73,8 +73,9 @@ void locomotion_update(
  * and during stopping. A newer valid target supersedes an adjustment smoothly.
  * Completion: command[CMD_SET_POSTURE] reports storage or planned adjustment
  * completion. That completion is not an IMU settling test; correction continues.
- * @note Grounded changes use fixed planned feet and no IMU correction yet.
- * A fresh valid request can recover a grounded link-only hold when outputs are healthy.
+ * @note Grounded changes use fixed planned feet plus bounded robot-frame IMU correction.
+ * A fresh valid request can recover a grounded link/IMU hold with healthy inputs/outputs.
+ * Fresh measurements alone never resume the interrupted adjustment.
  */
 RequestResult locomotion_set_posture(
     const RequestContext *request,
@@ -138,7 +139,7 @@ RequestResult locomotion_prepare(
  * Unlock posture/gait settings and begin IMU correction when usable; keep Start off.
  * Missing IMU data does not reject placement: hold, report it and keep Start readiness
  * false until usable. Completion is recorded confirmation, not measured foot contact.
- * @note This stage unlocks grounded posture changes; IMU correction comes later.
+ * @note Missing IMU latches a hold; a fresh set_posture explicitly recovers once healthy.
  */
 RequestResult locomotion_confirm_on_floor(
     const RequestContext *request
