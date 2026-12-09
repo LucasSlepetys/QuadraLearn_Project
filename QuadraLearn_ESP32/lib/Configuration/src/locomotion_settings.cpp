@@ -34,11 +34,11 @@ static const uint64_t CONTROL_PERIOD_US = 20000, MAX_UPDATE_GAP_US = 100000;
 //Grounded correction only; false keeps the planned posture open-loop.
 static const bool ATTITUDE_ENABLED = true;
 //P: extra tilt per measured angle error; order is roll, pitch.
-static const double ATTITUDE_KP[2] = {0.2, 0.2};
+static const double ATTITUDE_KP[2] = {0, 0};
 //D [s]: damp angular motion relative to the moving reference.
 static const double ATTITUDE_KD_S[2] = {0.0, 0.0};
 //I [1/s]: persistent-error correction; zero also disables accumulation.
-static const double ATTITUDE_KI_PER_S[2] = {0.1, 0.1};
+static const double ATTITUDE_KI_PER_S[2] = {0, 0};
 //Maximum extra tilt [degrees]; reaching this bound reports LIMITED.
 static const double ATTITUDE_MAX_CORRECTION_DEG[2] = {8.0, 8.0};
 //Maximum change in extra tilt [degrees/s]; the combined joint cap still applies.

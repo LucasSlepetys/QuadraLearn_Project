@@ -219,10 +219,11 @@ static void adapter_case(const char *fixture)
     char params[160];snprintf(params,sizeof(params),"{\"cycles\":1,\"duration_s\":0,\"forward_m_s\":%.9f,\"yaw_rate_rad_s\":0}",config.crawl.default_forward_m_s);
     expect(wire(4,"crawl_test","run",params).c_str(),"LOCO_OK",1);control();
     uint64_t began=now_us;
+    double stride=config.crawl.default_forward_m_s*config.crawl.cycle_s;
     limited_hold();
     CHECK(state().crawl.step_count==4 && state().crawl.cycle_count==1);
     CHECK(state().command[CMD_STOP].latest.result==OP_NONE);
-    CHECK(fabs(state().crawl.reference_xy_W_m[0]-.036)<1e-10);
+    CHECK(fabs(state().crawl.reference_xy_W_m[0]-stride)<1e-10);
     CHECK(now_us-began<10000000); //Fast default cycle, plus five seconds held.
     std::printf("One default cycle: %.2fs, travel %.1f mm (excludes 5s hold)\n",(now_us-began)*1e-6-5,
         state().crawl.reference_xy_W_m[0]*1000);
@@ -243,7 +244,7 @@ static void adapter_case(const char *fixture)
     expect(wire(7,"system","heartbeat").c_str(),"COMM_OK",1);control();
     expect(wire(8,"crawl_test","run",params).c_str(),"LOCO_OK",1);control();
     limited_hold();CHECK(state().crawl.step_count==8);
-    CHECK(fabs(state().crawl.reference_xy_W_m[0]-.072)<1e-10);
+    CHECK(fabs(state().crawl.reference_xy_W_m[0]-2*stride)<1e-10);
     uint64_t stop_at=now_us;stop_complete();
     std::printf("Explicit nominal return: %.2fs\n",(now_us-stop_at)*1e-6);
     //A timed attempt also finishes by zero-and-hold, never an automatic Stop.

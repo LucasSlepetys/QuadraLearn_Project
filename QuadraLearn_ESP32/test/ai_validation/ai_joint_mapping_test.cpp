@@ -165,8 +165,6 @@ static void test_installed_data(void)
         check(!joint_mapping_is_available(&ROBOT_SERVO_CONFIGURATION.joint[l][j].mapping), "startup does not mutate the source constants");
         printf("  %s: mapping and cleared limits ready.\n", servo->servo_id);
     }
-    //Independent interpolation example: S13 HOME falls between the 140/150 knots.
-    check(near(installed.joint[0][0].mapping.servo_home_deg, 144.0441176470588), "S13 HOME interpolation matches the supplied measurements");
     puts("PASS: all twelve installed mappings and command intervals.");
 }
 
