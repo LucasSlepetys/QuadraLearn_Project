@@ -5,6 +5,7 @@
  * Enum names are explicit wire strings; consumers do not depend on enum integers.
  */
 #include "locomotion_protocol.h"
+#include "protocol_reply.h"
 #include <math.h>
 #include <string.h>
 
@@ -241,10 +242,8 @@ cJSON *locomotion_protocol_write_status(void)
 
 cJSON *locomotion_protocol_write_reply(const RequestResult *r, int include_status)
 {
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddNumberToObject(o,"version",1); cJSON_AddStringToObject(o,"type","reply");
-    number(o,"id",r->request_id); cJSON_AddStringToObject(o,"module","locomotion");
-    cJSON_AddBoolToObject(o,"accepted",r->accepted); cJSON_AddStringToObject(o,"code",locomotion_protocol_code_name(r->code));
+    cJSON *o = protocol_reply_create(1,r->request_id,"locomotion",r->accepted,locomotion_protocol_code_name(r->code));
+    if (!o) return NULL;
     if (r->leg!=LEG_NONE || r->joint!=JOINT_NONE || r->has_angle_details) {
         cJSON *d = cJSON_AddObjectToObject(o,"details");
         number(d,"leg",r->leg); number(d,"joint",r->joint);

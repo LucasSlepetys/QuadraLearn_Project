@@ -7,6 +7,8 @@
 #include "request_router.h"
 #include "communication.h"
 #include "internal/locomotion_protocol.h"
+#include "internal/sensor_protocol.h"
+#include "protocol_reply.h"
 #include "locomotion_settings.h"
 #include <math.h>
 #include <stdio.h>
@@ -38,11 +40,7 @@ static int request_id(const cJSON *o, uint32_t *id)
 }
 static cJSON *basic_reply(int has_id, uint32_t id, const char *module, int accepted, const char *code)
 {
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddNumberToObject(o,"version",1); cJSON_AddStringToObject(o,"type","reply");
-    cJSON_AddItemToObject(o,"id",has_id ? cJSON_CreateNumber(id) : cJSON_CreateNull());
-    cJSON_AddStringToObject(o,"module",module); cJSON_AddBoolToObject(o,"accepted",accepted);
-    cJSON_AddStringToObject(o,"code",code); return o;
+    return protocol_reply_create(has_id,id,module,accepted,code);
 }
 static void retain_reply(cJSON *message, int has_id, uint32_t id, const char *module)
 {
@@ -75,6 +73,8 @@ static cJSON *system_reply(uint32_t id, const char *command)
         cJSON_AddStringToObject(info,"heartbeat_command","heartbeat");
         cJSON_AddBoolToObject(info,"walking_available",1);
         cJSON_AddBoolToObject(info,"imu_correction_available",1);
+        const char *reads[] = {"feedback/get_snapshot","imu/get_snapshot","kinematics/get_foot_positions"};
+        cJSON_AddItemToObject(info,"read_services",cJSON_CreateStringArray(reads,3));
         if (locomotion_config) {
             const CrawlSettings *c=&locomotion_config->crawl;
             const SupportShiftSettings *support=&locomotion_config->support;
@@ -152,7 +152,14 @@ static void dispatch(const char *line, uint64_t now_us)
                 extension->add_status(cJSON_GetObjectItemCaseSensitive(o,"status"));
             retain_reply(o,1,id,module);
         }
+    } else if (same(module,"feedback") || same(module,"imu") || same(module,"kinematics")) {
+        cJSON *data = NULL;
+        error = sensor_protocol_handle(module,command,params,now_us,&data);
+        cJSON *o = basic_reply(1,id,module,error==NULL,error ? error : "COMM_OK");
+        if (data && !cJSON_AddItemToObject(o,"data",data)) { cJSON_Delete(data); cJSON_Delete(o); o=NULL; }
+        retain_reply(o,1,id,module);
     } else {
+        //Add future production modules here; keep trial-only routes in extension.
         cJSON *o=extension && extension->handle ? extension->handle(module,command,params,id,now_us,link.healthy) : NULL;
         if (o) retain_reply(o,1,id,module);
         else error_reply(1,id,module,"COMM_UNKNOWN_MODULE");

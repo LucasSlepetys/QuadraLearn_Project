@@ -13,9 +13,11 @@
 
 #include "locomotion.h"
 #include "locomotion_trial.h"
+#include "request_router.h"
 #include "forward_kinematics.h"
 #include "internal/standing_posture.h"
 
+static LocomotionConfig test_settings;
 static uint64_t imu_stale_stamp;
 int imu_initialize(const ImuSettings *,const ImuMountGeometry *) { return 1; }
 void imu_update(uint64_t) {}
@@ -60,6 +62,7 @@ static void normal_disable(void)
 int main(void)
 {
     configure();Serial.capacity=64;
+    locomotion_settings_prepare(&test_settings,&bench_installed);
     setup();run_robot(150000);
     CHECK(writes==0 && rises==0);
     CHECK(normal_state().pwm_state==PWM_DISABLED);
@@ -74,7 +77,7 @@ int main(void)
     CHECK(normal_state().state==STATE_WAITING_FOR_FLOOR);
     CHECK(normal_state().problem[LOCO_FEEDBACK_INVALID].active);
     JointAngles destination;
-    CHECK(standing_calculate_targets(&settings,&settings.initial_posture,&destination).accepted);
+    CHECK(standing_calculate_targets(&test_settings,&test_settings.initial_posture,&destination).accepted);
     for(int n=0;n<12;n++) {
         CHECK(fabs(bench_output().commanded[n/3][n%3].q_rad-destination.q_rad[n/3][n%3])<1e-10);
         CHECK(attached[n]);
@@ -85,7 +88,7 @@ int main(void)
     //Exercise the exact application hook at real UART throughput with fake PWM.
     Serial.clock_us=&ai_now_us;
     char run_params[160];snprintf(run_params,sizeof(run_params),
-        "{\"cycles\":1,\"duration_s\":0,\"forward_m_s\":%.9f,\"yaw_rate_rad_s\":0}",settings.crawl.default_forward_m_s);
+        "{\"cycles\":1,\"duration_s\":0,\"forward_m_s\":%.9f,\"yaw_rate_rad_s\":0}",test_settings.crawl.default_forward_m_s);
     enqueue("crawl_test","run",run_params);run_robot(500000);
     CHECK(normal_state().start_active);
     for(int n=0;n<600 && normal_state().state!=STATE_STANDING;n++) {
@@ -118,7 +121,7 @@ int main(void)
     CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_COMPLETED);
     CHECK(normal_state().planned_posture.height_m==0.1658);
     PostureCommand goal={0.1658,0,0};
-    CHECK(standing_calculate_targets(&settings,&goal,&destination).accepted);
+    CHECK(standing_calculate_targets(&test_settings,&goal,&destination).accepted);
     for(int n=0;n<12;n++) CHECK(fabs(bench_output().commanded[n/3][n%3].q_rad-destination.q_rad[n/3][n%3])<1e-10);
     //Grounded link loss holds, reconnect alone holds, a fresh request resumes.
     enqueue("locomotion","set_posture","{\"height_m\":0.1608,\"roll_rad\":0.06,\"pitch_rad\":0}");
@@ -135,7 +138,7 @@ int main(void)
     CHECK(normal_state().command[CMD_SET_POSTURE].latest.result==OP_COMPLETED);
     for(int n=0;n<12;n++) CHECK(attached[n]);
     //Stale IMU on the actual app path must hold MCPWM, not detach it.
-    imu_stale_stamp=ai_now_us-settings.attitude.max_imu_age_us;
+    imu_stale_stamp=ai_now_us-test_settings.attitude.max_imu_age_us;
     run_robot(30000);
     CHECK(normal_state().state==STATE_FAULT_HOLD && normal_state().last_fault.code==LOCO_IMU_STALE);
     int stale_writes=writes;

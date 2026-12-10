@@ -42,7 +42,10 @@ void request_router_set_extension(const RequestRouterExtension *extension);
 
 /* Normal wire routes:
  * system/get_info: settings and capabilities. system/heartbeat: refresh link health.
- * locomotion/<public command>: one C API call. Sensors/bench routes are not exposed.
+ * locomotion/<public command>: one C API call.
+ * feedback/get_snapshot, imu/get_snapshot: shared measured records in reply.data.
+ * kinematics/get_foot_positions: measured FK; required max_age_us, optional leg.
+ * Trial-only routes stay in the application extension, not these production handlers.
  * Each request has version=1,type="request",id,module,command,params.
  * Unknown/malformed requests get accepted=false and COMM_*; unrecoverable id is null.
  * One immediate reply per request. Automatic status has no request id.

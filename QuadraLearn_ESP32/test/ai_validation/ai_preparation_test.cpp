@@ -44,6 +44,11 @@ static void setup(void)
 {
     CHECK(servo_configuration_prepare(&installed)==12);
     locomotion_settings_prepare(&config,&installed);
+#ifdef AI_TEST_NONZERO_PD
+    //Explicit fixture for correction tests; real robot gains may all be zero.
+    config.attitude.kp[0]=config.attitude.kp[1]=0.35;
+    config.attitude.kd_s[0]=config.attitude.kd_s[1]=0.04;
+#endif
     config.attitude.enabled=AI_TEST_ATTITUDE!=0; //Keep existing open-loop regression cases separate.
 #ifndef AI_TEST_USER_ATTITUDE
     //The original PID tests exercise I=0 first, independently of tuned robot defaults.

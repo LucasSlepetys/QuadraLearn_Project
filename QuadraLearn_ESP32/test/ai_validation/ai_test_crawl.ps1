@@ -16,13 +16,15 @@ foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\stan
     'Locomotion\src\internal\crawl_plan.cpp','Locomotion\src\internal\crawl_controller.cpp',
     'Locomotion\src\internal\support_shift.cpp','Locomotion\src\internal\support_step.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
-    'Communication\src\internal\locomotion_protocol.cpp','Kinematics\src\coordinate_transform.cpp',
+    'Communication\src\internal\locomotion_protocol.cpp','Communication\src\internal\sensor_protocol.cpp',
+    'Communication\src\protocol_reply.cpp','Kinematics\src\coordinate_transform.cpp',
     'Kinematics\src\inverse_kinematics.cpp','Kinematics\src\forward_kinematics.cpp',
     'ServoSupport\src\servo_calibration.cpp','ServoSupport\src\joint_mapping.cpp',
     'Configuration\src\servo_configuration.cpp','Configuration\src\robot_geometry.cpp',
     'Configuration\src\installed_endpoints.cpp','Configuration\src\locomotion_settings.cpp',
     'Configuration\src\communication_settings.cpp')) { $sources+=Join-Path $libRoot $name }
 $sources+=Join-Path $jsonRoot 'cJSON.c'
+$sources+=Join-Path $PSScriptRoot 'ai_sensor_snapshot_stubs.cpp'
 $out=Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Crawl-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $out | Out-Null
 $binary=Join-Path $out 'crawl.exe'
